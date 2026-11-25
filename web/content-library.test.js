@@ -91,3 +91,41 @@ test('fixed reader passes the exact member and version into attachment rendering
  await ui.show(root,'set',{kind:'revision',version:'retained-v1',member:'missing'});
  assert.equal(readings.length,1,'failed reading must not enter recent shortcuts');
 });
+test('document set reader and overview expose revise-in-chat trigger bound to selected version',async()=>{
+ const makeRoot=()=>{
+  const nodes=new Map();const reopenButtons=[{disabled:false,onclick:null}];
+  return {
+   reopenButtons,
+   isConnected:true,
+   innerHTML:'',
+   querySelector(selector){
+    if(selector==='[data-management]')return null;
+    if(selector==='[data-library-body]')return {innerHTML:'',querySelectorAll:()=>[]};
+    if(!nodes.has(selector))nodes.set(selector,{addEventListener(){},innerHTML:'',textContent:''});
+    return nodes.get(selector);
+   },
+   querySelectorAll(selector){return selector==='[data-reopen-set]'?reopenButtons:[];}
+  };
+ };
+ const sandbox={URLSearchParams,localStorage:{setItem(){}}};
+ vm.runInNewContext(fs.readFileSync(__dirname+'/content-library.js','utf8'),sandbox);
+ const calls=[];
+ const selection={kind:'revision',id:'rev-2'};
+ const member={key:'architecture',thought_id:'note-1',title:'Architecture',role:'architecture',body:'# Arch'};
+ const ui=sandbox.ThoughtFlowLibrary.create({
+  api:async()=>({id:'set-9',title:'Order Service',description:'Core set',state:'working',selection,versions:[selection],members:[member],sources:[]}),
+  t:x=>x,escapeHTML:x=>String(x||''),date:x=>x,isSetCurrent:()=>true,markdown:()=>'<p>Arch</p>',
+  reopenSet:async req=>{calls.push(req);}
+ });
+ const overviewRoot=makeRoot();
+ await ui.show(overviewRoot,'set-9',{kind:'revision',version:'rev-2'});
+ assert.match(overviewRoot.innerHTML,/data-reopen-set/);
+ await overviewRoot.reopenButtons[0].onclick();
+ const memberRoot=makeRoot();
+ await ui.show(memberRoot,'set-9',{kind:'revision',version:'rev-2',member:'architecture'});
+ assert.match(memberRoot.innerHTML,/data-reopen-set/);
+ await memberRoot.reopenButtons[0].onclick();
+ assert.equal(calls.length,2);
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[0])),{set_id:'set-9',selection:{kind:'revision',id:'rev-2'}});
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[1])),{set_id:'set-9',selection:{kind:'revision',id:'rev-2'}});
+});

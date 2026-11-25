@@ -149,7 +149,7 @@ function installComposeReaderDom(dom) {
 
 function makeDomStub(initial = {}) {
   const store = { ...initial };
-  const controls = ["search-query", "search-tags",
+  const controls = ["search-query", "search-tags", "search-mode",
     "topic-filter", "event-type-filter",
     "thought-filter", "settings-drawer-event-type", "settings-drawer-event-resource",
     "settings-help-visible"];
@@ -461,7 +461,9 @@ function loadAppFunctionsWith(opts = {}) {
       renderDashboardCaptureSessions,
       renderTopics,
       runSearch,
+      renderResults,
       renderSearchIdle,
+      renderLifecycleStatusBanner,
       renderTopicCandidateImpact,
       renderTopicCandidates,
       renderTopicRules,
@@ -1421,8 +1423,7 @@ test("restoreRoutePage populates search inputs from the query object", () => {
     q: "vector store",
     topic_id: "t-1",
     tags: "rag,llm",
-    // Legacy keys are silently ignored — they no longer correspond to
-    // any input on the search page.
+    // Legacy filter keys remain ignored; mode restores #search-mode.
     mode: "keyword",
     from: "2026-01-01",
     to: "2026-12-31",
@@ -1435,7 +1436,7 @@ test("restoreRoutePage populates search inputs from the query object", () => {
   assert.equal(dom.store["search-query"], "vector store");
   assert.equal(dom.store["search-tags"], "rag,llm");
   assert.equal(dom.store["search-topic-id"] ?? "", "");
-  assert.equal(dom.store["search-mode"] ?? "", "");
+  assert.equal(dom.store["search-mode"], "keyword");
   assert.equal(dom.store["search-explain_checked"] ?? false, false);
   assert.deepEqual(Array.from(app._state.selectedThoughts), ["thought-7", "thought-8"]);
 });
@@ -1445,12 +1446,12 @@ test("restoreRoutePage ignores unknown / malformed keys without throwing", () =>
   const app = loadAppFunctionsWith({ dom, exposeState: true });
 
   // Non-string where a string is expected, plus unknown keys — must not throw.
-  // Route restoration treats the URL as authoritative, so absent recognized
+  // Route restoration treats the URL as authoritative, so absent/malformed
   // keys reset their controls to defaults instead of preserving stale UI.
   app._state.selectedThoughts = new Set(["keep"]);
   app.restoreRoutePage("search", { q: 7, mode: null, random: "thing" });
   assert.equal(dom.store["search-query"] ?? "", "");
-  assert.equal(dom.store["search-mode"] ?? "", "");
+  assert.equal(dom.store["search-mode"], "keyword");
   assert.deepEqual(Array.from(app._state.selectedThoughts), []);
 
   // Unknown page identifier is a no-op.
@@ -3779,4 +3780,88 @@ test("sidebar ignores malformed or external shortcuts, escapes titles, and survi
   app.rememberSidebarReading({title:"Readable",href:"#/notes?id=readable",kind:"thought"});
   assert.equal(app.sidebarReadings()[0].title,"Readable");
   app.renderWorkspaceSidebar();assert.match(recent.innerHTML,/Readable/);
+});
+
+test("search mode serializer omits default keyword mode, restores non-default mode, and toggles fallback notice", async () => {
+  const dom = makeDomStub({ "search-query": "architecture", "search-tags": "design", "search-mode": "keyword" });
+  const results = makeElementStub("div");
+  const notice = makeElementStub("div");
+  notice.hidden = true;
+  dom.nodes["search-results"] = results;
+  dom.nodes["search-mode-notice"] = notice;
+  dom.nodes["selected-count"] = makeElementStub("span");
+  dom.nodes["add-selected-compose"] = makeElementStub("button");
+  dom.nodes["clear-selected"] = makeElementStub("button");
+
+  let requestedURL = "";
+  const app = loadAppFunctionsWith({
+    dom,
+    exposeState: true,
+    fetch: async (url) => {
+      requestedURL = String(url);
+      return {
+        ok: true,
+        json: async () => ({
+          data: {
+            mode: "semantic",
+            effective_mode: "keyword",
+            results: [{ thought_id: "t-1", title: "Architecture", snippet: "design", actions: [] }],
+          },
+        }),
+      };
+    },
+  });
+
+  // Default keyword mode stays omitted from hash URLs.
+  assert.equal(app.PAGE_SERIALIZERS.search().mode, undefined);
+
+  // Restoring non-default mode updates #search-mode and serializes into hash.
+  app.restoreRoutePage("search", { q: "architecture", mode: "hybrid" });
+  assert.equal(dom.nodes["search-mode"].value, "hybrid");
+  assert.equal(app.PAGE_SERIALIZERS.search().mode, "hybrid");
+
+  // Running semantic search sends mode=semantic and displays fallback notice when degraded to keyword.
+  dom.nodes["search-mode"].value = "semantic";
+  await app.runSearch({ preventDefault() {} });
+  assert.match(requestedURL, /mode=semantic/);
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /search\.mode\.fallback/);
+
+  // Non-degraded results clear and hide the fallback notice.
+  app.renderResults({ mode: "hybrid", effective_mode: "hybrid", results: [] });
+  assert.equal(notice.hidden, true);
+  assert.equal(notice.textContent, "");
+});
+
+test("lifecycle status banner and typed document panel expose unified 4-state semantics without altering plain notes", () => {
+  const app = loadAppFunctions();
+  const banner = app.renderLifecycleStatusBanner({
+    savedLabel: "working",
+    revisionId: "r-2",
+    validationLabel: "passed",
+    approvalLabel: "ready_for_use",
+  });
+  assert.match(banner, /tf-lifecycle-banner/);
+  assert.match(banner, /lifecycle\.saved/);
+  assert.match(banner, /working · r-2/);
+  assert.match(banner, /lifecycle\.validation/);
+  assert.match(banner, /lifecycle\.approval/);
+
+  const typedHTML = app.renderThoughtDetailPanel({
+    thought: {
+      id: "doc-1",
+      user_title: "Design Doc",
+      document: { document_id: "doc-1" },
+      document_profile: { profile_id: "builtin.design-doc", version: 2 },
+    },
+    content: { ai_notes: "Body" },
+  });
+  assert.match(typedHTML, /tf-lifecycle-banner/);
+  assert.match(typedHTML, /builtin\.design-doc/);
+
+  const plainHTML = app.renderThoughtDetailPanel({
+    thought: { id: "note-1", user_title: "Plain Note" },
+    content: { original: "Body" },
+  });
+  assert.doesNotMatch(plainHTML, /tf-lifecycle-banner/);
 });

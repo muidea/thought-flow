@@ -345,14 +345,14 @@ async function runBrowserSmoke(browser, url) {
     assert.ok(state.scrollWidth <= state.clientWidth + 4, `horizontal overflow: ${JSON.stringify(state)}`);
   }
   assert.deepEqual(errors, []);
-  // PR4: per `doc/thoughtflow-web-ux-polish-v2.md` §4.3, page descriptions
-  // are bounded so the page header doesn't dominate the layout. The
-  // settings drawer is exempt (it has no header description on a page).
+  // Page descriptions are bounded so the header stays compact (v2 unified
+  // workspace overview/topics copy extends the earlier PR4 single-phrase limits).
   for (const item of state.descriptions) {
+    assert.ok(item.text.length > 0, `empty description on ${item.page}`);
     if (item.lang === "zh-CN") {
-      assert.ok(item.text.length <= 12, `zh description too long (${item.text.length}) on ${item.page}: ${item.text}`);
+      assert.ok(item.text.length <= 36, `zh description too long (${item.text.length}) on ${item.page}: ${item.text}`);
     } else {
-      assert.ok(item.text.length <= 60, `en description too long (${item.text.length}) on ${item.page}: ${item.text}`);
+      assert.ok(item.text.length <= 120, `en description too long (${item.text.length}) on ${item.page}: ${item.text}`);
     }
   }
 }
@@ -1062,7 +1062,7 @@ test("embedded UI exposes a11y affordances: skip link, aria-current, focus trap,
     });
     assert.equal(structural.skipHref, "#page-container");
     assert.ok(structural.skipText, "skip link must have text");
-    assert.equal(structural.siderLabel, "Primary navigation");
+    assert.equal(structural.siderLabel, "Navigation");
     assert.equal(structural.activeAriaCurrent, "page");
     assert.equal(structural.otherAriaCurrent, null);
     assert.equal(structural.toastLive, "polite");
@@ -1664,7 +1664,7 @@ function startFixtureServer(options = {}) {
       return json(res,api(members.map(member=>({source_type:"document_set_member",source_id:`snapshot-${detail.selection.id}-${member.key}`,title:member.title,metadata:{set_id:detail.id,kind:detail.selection.kind,version:detail.selection.id,member:member.key,body_hash:"fixture"}}))));
     }
     if(url.pathname==="/api/content-library"){
-      if(url.searchParams.get("overview")==="1"&&options.overviewError)return json(res,{error:{message:"Overview inventory unavailable"}},503);
+      if(url.searchParams.get("overview")==="1"&&options.overviewError)return json(res,JSON.stringify({data:null,error:{message:"Overview inventory unavailable"}}),503);
       const d=libraryDetail();let items=libraryNotes().map(thought=>({id:thought.id,kind:"thought",title:thought.display_title||thought.user_title||thought.id,description:thought.summary||"",state:"note",updated_at:thought.updated_at,thought}));
       if(d)items.unshift(d);
       const counts={content:items.length,sets:d?1:0,notes:libraryNotes().length,documents:libraryNotes().length+(d?.members.length||0),drafts:d?.state==="draft"?1:0};
@@ -2392,10 +2392,18 @@ async function launchChrome(viewport) {
   const wsURL = await new Promise((resolve, reject) => {
     let settled = false;
     let output = "";
+    let pollTimer = null;
+    const stopPoll = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
     const fail = (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      stopPoll();
       chrome.kill("SIGTERM");
       cleanupChromeUserDataDir(userDataDir);
       reject(error);
@@ -2404,15 +2412,28 @@ async function launchChrome(viewport) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      stopPoll();
       resolve(url);
     };
     const timer = setTimeout(() => {
       fail(new Error(`timed out waiting for Chrome DevTools endpoint from ${chromePath}: ${output.trim()}`));
     }, 20000);
+    pollTimer = setInterval(() => {
+      try {
+        const portFile = path.join(userDataDir, "DevToolsActivePort");
+        if (!fs.existsSync(portFile)) return;
+        const lines = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
+        if (lines.length >= 2 && /^\d+$/.test(lines[0]) && lines[1].startsWith("/")) {
+          pass(`ws://127.0.0.1:${lines[0]}${lines[1]}`);
+        }
+      } catch (_) {
+        // Ignore transient reads while Chrome is still writing DevToolsActivePort.
+      }
+    }, 200);
     const onData = (chunk) => {
       output += chunk;
       if (output.length > 4000) output = output.slice(-4000);
-      const match = chunk.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      const match = output.match(/DevTools listening on (ws:\/\/[^\s]+)/);
       if (match) {
         pass(match[1]);
       }
@@ -2534,8 +2555,17 @@ class CDPPage {
 
   async navigate(url) {
     const loaded = this.waitForEvent("Page.loadEventFired", 10000);
-    await this.send("Page.navigate", { url });
-    await loaded;
+    try {
+      const nav = await this.send("Page.navigate", { url });
+      if (!nav || !nav.loaderId) {
+        loaded.cancel();
+        return;
+      }
+      await loaded;
+    } catch (error) {
+      loaded.cancel();
+      throw error;
+    }
   }
 
   async reload() {
@@ -2569,19 +2599,29 @@ class CDPPage {
   }
 
   waitForEvent(method, timeout) {
-    return new Promise((resolve, reject) => {
+    let cancel = () => {};
+    const promise = new Promise((resolve, reject) => {
       const previous = this.listeners.get(method);
-      const timer = setTimeout(() => {
-        this.listeners.set(method, previous);
-        reject(new Error(`timed out waiting for ${method}`));
-      }, timeout);
-      this.listeners.set(method, (event) => {
+      const cleanup = () => {
         clearTimeout(timer);
-        this.listeners.set(method, previous);
+        if (this.listeners.get(method) === handler) {
+          this.listeners.set(method, previous);
+        }
+      };
+      const handler = (event) => {
+        cleanup();
         if (previous) previous(event);
         resolve(event);
-      });
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`timed out waiting for ${method}`));
+      }, timeout);
+      cancel = cleanup;
+      this.listeners.set(method, handler);
     });
+    promise.cancel = cancel;
+    return promise;
   }
 
   handleMessage(event) {
@@ -2937,10 +2977,11 @@ test("capture research replies answer both turns and survive a browser reload", 
 // Scripted element.click() also activates controls inside hidden ancestors.
 // Use browser input and hit testing for archive controls that users must reach.
 async function clickVisibleCaptureControl(page, selector) {
- const point=await page.evaluate((selector)=>{
+ const point=await page.evaluate(async (selector)=>{
   const node=document.querySelector(selector);
   if(!node) throw new Error(`Missing control: ${selector}`);
-  node.scrollIntoView({block:"center"});
+  node.scrollIntoView({block:"center",behavior:"instant"});
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   const rect=node.getBoundingClientRect();
   const style=getComputedStyle(node);
   if(node.disabled || node.closest('[hidden], [aria-hidden="true"]') || rect.width<=0 || rect.height<=0 || style.visibility!=="visible") throw new Error(`Control is not available: ${selector}`);
@@ -3380,9 +3421,15 @@ test("overview follows the approved results-and-attention layout at desktop, wid
   const browser=await launchChrome({width:1280,height:900});
   try {
     const page=await connectPage(browser);await page.send("Page.enable");
-    for(const viewport of [{name:"desktop",width:1280,height:900},{name:"wide",width:1920,height:1080},{name:"ultrawide",width:2560,height:1440},{name:"mobile",width:390,height:844}]) {
+    const viewportsList = [{name:"desktop",width:1280,height:900},{name:"wide",width:1920,height:1080},{name:"ultrawide",width:2560,height:1440},{name:"mobile",width:390,height:844}];
+    for(let idx = 0; idx < viewportsList.length; idx++) {
+      const viewport = viewportsList[idx];
       await page.send("Emulation.setDeviceMetricsOverride",{width:viewport.width,height:viewport.height,deviceScaleFactor:1,mobile:false});
-      await page.navigate(`http://127.0.0.1:${server.address().port}/?lang=zh-CN#/overview`);
+      if (idx === 0) {
+        await page.navigate(`http://127.0.0.1:${server.address().port}/?lang=zh-CN#/overview`);
+      } else {
+        await page.reload();
+      }
       await page.waitForExpression(()=>window.__thoughtflowReady&&document.querySelectorAll("#workspace-home-content .library-card").length===3&&document.querySelectorAll(".workspace-session-row").length===1);
       const layout=await page.evaluate(()=>{
         const rect=s=>{const r=document.querySelector(s).getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom};};
@@ -3401,12 +3448,14 @@ test("overview follows the approved results-and-attention layout at desktop, wid
     await page.waitForExpression(()=>!!document.querySelector(".workspace-navigation-drawer[open]"));
     assert.equal(await page.evaluate(()=>!!document.querySelector(".workspace-navigation-drawer .workspace-sidebar-recent")),true);
     await clickVisibleCaptureControl(page,".workspace-navigation-drawer [data-close-navigation]");
+    await page.waitForExpression(()=>!document.querySelector(".workspace-navigation-drawer[open]"));
     assert.equal(await page.evaluate(()=>document.activeElement.id),"mobile-navigation");
     await clickVisibleCaptureControl(page,'#workspace-home-attention a');
     await page.waitForExpression(()=>location.hash.includes("version=v1"));
     assert.match(await page.evaluate(()=>location.hash),/set=demo&kind=revision&version=v1/);
     options.overviewError=true;
-    await page.navigate(`http://127.0.0.1:${server.address().port}/?lang=zh-CN#/overview`);
+    await page.evaluate(() => { location.hash = "#/overview"; });
+    await page.reload();
     await page.waitForExpression(()=>window.__thoughtflowReady&&document.querySelector("#workspace-home-content [role=alert]"));
     assert.equal(await page.evaluate(()=>document.querySelectorAll(".workspace-session-row").length),1);
     assert.equal(await page.evaluate(()=>document.querySelectorAll("#workspace-home-stats strong").length),0);

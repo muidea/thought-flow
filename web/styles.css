@@ -2836,3 +2836,11 @@ textarea:focus-visible {
 @media(max-width:800px) {
  .tf-sider>.workspace-navigation-label,.tf-sider>.workspace-sidebar-recent {display:none}
 }
+
+.tf-lifecycle-banner {display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:8px 0 12px;padding:10px 12px;border-radius:8px;background:#f7f9fd;border:1px solid #e5ebf5;font-size:12px}
+.tf-lifecycle-banner-item {display:inline-flex;align-items:center;gap:6px}
+.tf-lifecycle-stages {display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+.tf-lifecycle-stage {display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:#fafbfe;border:1px solid #edf0f5}
+.tf-lifecycle-stage-label {font-size:11px;font-weight:600;color:#687a92;margin-right:2px}
+.tf-legacy-notice {margin:8px 0;padding:8px 12px;border-radius:6px;background:#fbf6ea;border:1px solid #ecdcb9;color:#85642b;font-size:12px;line-height:1.6}
+#search-mode {min-width:120px}

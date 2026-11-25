@@ -150,6 +150,20 @@ function parseRoute(hash) {
   return { page: "dashboard", nav: "overview", params: {}, query };
 }
 
+function normalizedSearchMode(value) {
+  const mode = String(value || "").trim().toLowerCase();
+  return mode === "hybrid" || mode === "semantic" ? mode : "keyword";
+}
+
+function renderLifecycleStatusBanner({ savedLabel = "", revisionId = "", validationLabel = "", approvalLabel = "", extraMeta = "" } = {}) {
+  const items = [
+    savedLabel ? [t("lifecycle.saved"), revisionId ? `${savedLabel} · ${revisionId}` : savedLabel] : null,
+    validationLabel ? [t("lifecycle.validation"), validationLabel] : null,
+    approvalLabel ? [t("lifecycle.approval"), approvalLabel] : null,
+  ].filter(Boolean);
+  return `<div class="tf-lifecycle-banner">${items.map(([label, value]) => `<span class="tf-lifecycle-banner-item"><span class="pill">${escapeHTML(label)}</span><span>${escapeHTML(value)}</span></span>`).join("")}${extraMeta ? `<span class="tf-text-secondary">${escapeHTML(extraMeta)}</span>` : ""}</div>`;
+}
+
 // Each page declares how its inputs/UI map into the hash query. Only fields
 // that differ from defaults are written. This keeps short URLs for the common
 // case and avoids polluting the history with intermediate keystrokes.
@@ -160,6 +174,8 @@ const PAGE_SERIALIZERS = {
     if (v) q.q = v;
     const tags = $("#search-tags")?.value.trim();
     if (tags) q.tags = tags;
+    const mode = normalizedSearchMode($("#search-mode")?.value);
+    if (mode !== "keyword") q.mode = mode;
     if (state.selectedThoughts.size > 0) q.selected = Array.from(state.selectedThoughts).join(",");
     return q;
   },
@@ -213,6 +229,7 @@ function restoreRoutePage(page, query) {
   if (page === "search") {
     $("#search-query").value = typeof query.q === "string" ? query.q : "";
     $("#search-tags").value = typeof query.tags === "string" ? query.tags : "";
+    if ($("#search-mode")) $("#search-mode").value = normalizedSearchMode(query.mode);
     if (typeof query.selected === "string" && query.selected) {
       state.selectedThoughts = new Set(query.selected.split(",").filter(Boolean));
     } else {
@@ -1656,6 +1673,7 @@ function libraryUI() {
     homeRegions(){return {stats:$("#workspace-home-stats"),attention:$("#workspace-home-attention"),count:$("#workspace-attention-count")};},
     homeLoaded(result){state.homeArchivedSessions=new Set(result.archived_sessions||[]);renderDashboardCaptureSessions();},
     openSession(id){navigateHash(buildRouteHash("capture"),{force:true});switchCaptureSession(id);},
+    reopenSet(request){return reopenDocumentSetInCapture(request);},
     addSources(request){return addSavedComposeSources(request).then(()=>openComposeSources()).catch(error=>toast(error.message));},
     pickSet(){return openSavedSourcePicker({setsOnly:true});},
     listQuery(q){state.libraryQuery={layout:q.layout,kind:q.kind,state:q.state||"",q:q.q,sort:q.sort,page:String(q.page)};if(state.route?.page==="thoughts"&&!state.route.query.set&&!state.route.params.thoughtId){replaceHashSilently(buildRouteHash("thoughts",{},state.libraryQuery));state.route.query={...state.libraryQuery};}},
@@ -1667,9 +1685,9 @@ function libraryUI() {
 }
 
 function renderThoughtsList() {
-  if(!globalThis.ThoughtFlowLibrary)return;
+  if(!globalThis.ThoughtFlowLibrary)return Promise.resolve();
   const q=state.route?.page==="thoughts"&&!state.route.query.set&&!state.route.params.thoughtId ? state.route.query : state.libraryQuery;
-  libraryUI().list($("#thought-list"),{layout:q?.layout||"grouped",kind:q?.kind||"all",state:q?.state||"",sort:q?.sort||"updated",page:Number(q?.page)||1,q:$("#thought-filter")?.value||""});
+  return libraryUI().list($("#thought-list"),{layout:q?.layout||"grouped",kind:q?.kind||"all",state:q?.state||"",sort:q?.sort||"updated",page:Number(q?.page)||1,q:$("#thought-filter")?.value||""});
 }
 
 function renderEmptyThoughtPanels() {
@@ -1713,9 +1731,13 @@ function renderThoughtDetailPanel(snapshot) {
     [t("capture.context.tags"), joinCSV([...(thought.user_tags || []), ...(thought.ai_tags || [])])],
     [t("notes.status.topics"), joinCSV(thought.topic_ids || [])],
   ];
+  const docBanner = thought.document
+    ? `<div class="tf-lifecycle-banner"><span class="pill">${escapeHTML(t("document.open"))}</span><span>${escapeHTML(thought.document_profile?.profile_id || thought.document.document_id || "")}</span></div>`
+    : "";
   return `<div class="tf-result">
     ${thought.design_draft ? `<p role="status">${escapeHTML(t("notes.design_draft"))} — ${escapeHTML(t("docset.draft.notice"))}</p>` : ""}
     <a class="tf-btn" href="#/notes">${escapeHTML(t("library.back"))}</a><h1>${escapeHTML(title)}</h1>
+    ${docBanner}
     <div class="tf-action-row">
       <button class="tf-btn" data-read-thought="${escapeHTML(thought.id || "")}" type="button">${escapeHTML(t("notes.reader.open"))}</button>
       <a class="tf-btn" href="/api/thoughts/${encodeURIComponent(thought.id || "")}/markdown">${escapeHTML(t("notes.reader.download"))}</a>
@@ -1835,7 +1857,7 @@ async function loadThoughts() {
   if (state.activeThoughtSnapshot?.thought?.id) {
     upsertThoughtRecord(state.activeThoughtSnapshot.thought, { render: false });
   }
-  renderThoughtsList();
+  await renderThoughtsList();
   renderSidebarBadges();
 }
 
@@ -2053,7 +2075,7 @@ async function openTopic(topicId) {
  if (legacy) { await openCollectionWorkspace(topicId,epoch); if(epoch!==topicRequestEpoch)return; }
  else if(state.route?.query?.set_revision){navigateHash(globalThis.ThoughtFlowLibrary.route(topicId,{kind:"revision",id:state.route.query.set_revision},state.route.query.member,state.route.query.section));return;}
  else if(collection){$("#topic-document").innerHTML=`<a class="tf-btn" href="${escapeHTML(buildRouteHash("topics",{topicId},{references:"1",tab:"documents"}))}">${escapeHTML(t("docset.references"))}</a>`;}
- else { $("#topic-document").innerHTML = renderTopicDocumentMarkdown(detail.document || t("topics.document_empty")); renderAggregateConversion(topicId); }
+ else { $("#topic-document").innerHTML = `<p class="tf-legacy-notice">${escapeHTML(t("topics.legacy_aggregate_notice"))}</p>${renderTopicDocumentMarkdown(detail.document || t("topics.document_empty"))}`; renderAggregateConversion(topicId); }
   $("#refresh-topic").disabled = false;
   $("#open-topic-rules").disabled = false;
   populateTopicEditor(detail.topic);
@@ -2213,7 +2235,7 @@ async function createTopic(event) {
     method: "POST",
     body: JSON.stringify({
       name,
- mode: $("#topic-mode")?.value || "aggregate",
+ mode: $("#topic-mode")?.value || "collection",
  operation_id: workspaceOperationID(),
  search_policy: {topic_global_visible: true, owned_thoughts_global_default: true},
       description: $("#topic-description").value.trim(),
@@ -3906,6 +3928,7 @@ async function runSearch(event) {
   if (event) event.preventDefault();
   const queryText = $("#search-query").value.trim();
   const tags = csv($("#search-tags").value);
+  const mode = normalizedSearchMode($("#search-mode")?.value);
   if (!queryText && tags.length === 0) {
     state.lastResults = [];
     renderSearchIdle();
@@ -3914,6 +3937,7 @@ async function runSearch(event) {
   }
   const query = new URLSearchParams();
   query.set("q", queryText);
+  query.set("mode", mode);
   query.set("page", "1");
   query.set("page_size", "20");
   if (tags.length > 0) query.set("tags", tags.join(","));
@@ -3927,10 +3951,16 @@ async function runSearch(event) {
 
 function resetSearchFilters() {
   $("#search-tags").value = "";
+  if ($("#search-mode")) $("#search-mode").value = "keyword";
   runSearch().catch((error) => toast(error.message));
 }
 
 function renderSearchIdle() {
+  const notice = $("#search-mode-notice");
+  if (notice) {
+    notice.hidden = true;
+    notice.textContent = "";
+  }
   const list = $("#search-results");
   if (!list) return;
   list.innerHTML = `<div class="topic-meta">${escapeHTML(t("search.idle"))}</div>`;
@@ -3938,6 +3968,19 @@ function renderSearchIdle() {
 }
 
 function renderResults(response) {
+  const notice = $("#search-mode-notice");
+  if (notice) {
+    if (response?.mode && response?.effective_mode && response.mode !== response.effective_mode) {
+      notice.textContent = t("search.mode.fallback", {
+        requested: t(`search.mode.${response.mode}`),
+        effective: t(`search.mode.${response.effective_mode}`),
+      });
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
+  }
   const list = $("#search-results");
   const results = response.results || [];
   if (results.length === 0) {
@@ -4454,6 +4497,30 @@ async function reopenThoughtInCapture(thoughtId) {
   applyScratchpadToCaptureState(sp, { thoughtId: id });
   window.location.hash = "#/capture";
   toast(t("thoughts.action.reopen_capture_done"));
+}
+
+async function reopenDocumentSetInCapture(request) {
+  const id = String(request?.set_id || "").trim();
+  if (!id) return;
+  beginCaptureSelection();
+  captureSelectionEpoch++;
+  captureSetEpoch++;
+  const scope = captureRequestScope();
+  const payload = {};
+  if (request?.selection?.kind && request?.selection?.id) {
+    payload.kind = request.selection.kind;
+    payload.version = request.selection.id;
+  }
+  const result = await captureAPI(scope, `/api/document-sets/${encodeURIComponent(id)}/reopen-session`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!scope.isCurrent()) return;
+  const sp = result.scratchpad || result.Scratchpad || null;
+  if (!sp || !sp.session_id) throw new Error(t("toast.request_failed"));
+  applyScratchpadToCaptureState(sp, { thoughtId: null });
+  window.location.hash = "#/capture";
+  toast(t("library.reopen_set_done"));
 }
 
 // appendExpansionSections renders the post-refine expansion pipeline
@@ -5414,6 +5481,12 @@ function bind() {
   $("#search-form").addEventListener("submit", (event) => runSearch(event).catch((error) => toast(error.message)));
   $("#search-query").addEventListener("input", persistRouteDebounced);
   $("#search-tags").addEventListener("input", persistRouteDebounced);
+  $("#search-mode")?.addEventListener("change", () => {
+    persistRouteDebounced();
+    if ($("#search-query")?.value.trim() || $("#search-tags")?.value.trim()) {
+      runSearch().catch((error) => toast(error.message));
+    }
+  });
   $("#reset-search").addEventListener("click", () => { resetSearchFilters(); persistRouteDebounced(); });
   $("#thought-filter")?.addEventListener("input", () => {state.libraryQuery={...state.libraryQuery,page:"1"};clearTimeout(state.libraryFilterTimer);state.libraryFilterTimer=setTimeout(()=>renderThoughtsList(),180);});
   $("#refresh-thoughts")?.addEventListener("click", () => loadThoughts().catch((error) => toast(error.message)));
@@ -5678,14 +5751,11 @@ async function openDocumentEditor(id) {
  <details><summary>${escapeHTML(t("document.sources"))}</summary><p>${escapeHTML(t("document.evidence_private"))}</p><div data-document-sources></div><button class="tf-btn" data-document-add-source>${escapeHTML(t("document.add_source"))}</button></details>
  <label>${escapeHTML(t("document.body"))}<textarea data-document-body rows="24" spellcheck="false"></textarea></label></div>
  <aside data-document-issues></aside></div>
- <div class="tf-action-row"><button class="tf-btn" data-document-save>${escapeHTML(t("document.save"))}</button>
- <select data-document-review-mode><option value="semantic">${escapeHTML(t("document.review_semantic"))}</option><option value="manual">${escapeHTML(t("document.review_manual"))}</option></select>
- <button class="tf-btn" data-document-check>${escapeHTML(t("document.check"))}</button>
- <select data-document-delivery><option value="proposal">${escapeHTML(t("document.proposal"))}</option><option value="ready_for_use">${escapeHTML(t("document.ready_for_use"))}</option></select>
- <button class="tf-btn" data-document-finalize>${escapeHTML(t("document.finalize"))}</button>
- <button class="tf-btn" data-document-repair>${escapeHTML(t("document.repair"))}</button>
- <a class="tf-btn" data-document-draft-export>${escapeHTML(t("document.export_draft"))}</a>
- <a class="tf-btn" data-document-final-export>${escapeHTML(t("document.export_final"))}</a></div>`;
+ <div class="tf-action-row tf-lifecycle-stages">
+  <div class="tf-lifecycle-stage"><span class="tf-lifecycle-stage-label">${escapeHTML(t("lifecycle.stage.draft"))}</span><button class="tf-btn" data-document-save>${escapeHTML(t("document.save"))}</button><a class="tf-btn" data-document-draft-export>${escapeHTML(t("document.export_draft"))}</a></div>
+  <div class="tf-lifecycle-stage"><span class="tf-lifecycle-stage-label">${escapeHTML(t("lifecycle.stage.review"))}</span><select data-document-review-mode><option value="semantic">${escapeHTML(t("document.review_semantic"))}</option><option value="manual">${escapeHTML(t("document.review_manual"))}</option></select><button class="tf-btn" data-document-check>${escapeHTML(t("document.check"))}</button><button class="tf-btn" data-document-repair>${escapeHTML(t("document.repair"))}</button></div>
+  <div class="tf-lifecycle-stage"><span class="tf-lifecycle-stage-label">${escapeHTML(t("lifecycle.stage.finalize"))}</span><select data-document-delivery><option value="proposal">${escapeHTML(t("document.proposal"))}</option><option value="ready_for_use">${escapeHTML(t("document.ready_for_use"))}</option></select><button class="tf-btn" data-document-finalize>${escapeHTML(t("document.finalize"))}</button><a class="tf-btn" data-document-final-export>${escapeHTML(t("document.export_final"))}</a></div>
+ </div>`;
  document.body.appendChild(dialog);
  const editor = { id, snapshot, dialog, dirty:false, busy:false, epoch:0, serverChanged:false };
  editor.routeHash=window.location.hash;documentEditor = editor;
@@ -5754,7 +5824,13 @@ function renderDocumentStatus(editor) {
  if(!editor.dialog?.isConnected)return;
  const {snapshot,dialog}=editor;
  const current=editor.dirty || editor.serverChanged ? t("document.stale") : snapshot.freshness==="current" ? t(`document.${snapshot.report?.status || "not_run"}`) : t("document.not_run");
- dialog.querySelector("[data-document-status]").textContent=`${current} · ${snapshot.head.working_revision_id} · ${t("document.last_final")}: ${snapshot.head.finalized_revision_id || "—"} · ${snapshot.finalization ? t(`document.method.${snapshot.finalization.review_method}`) : ""} · ${t("document.source_state")}: ${t(`document.source.${snapshot.source_freshness || "snapshot"}`)}`;
+ dialog.querySelector("[data-document-status]").innerHTML=renderLifecycleStatusBanner({
+  savedLabel: editor.dirty ? t("document.stale") : t("library.saved"),
+  revisionId: snapshot.head.working_revision_id,
+  validationLabel: current,
+  approvalLabel: snapshot.head.finalized_revision_id ? `${snapshot.head.finalized_revision_id}${snapshot.finalization ? ` · ${t(`document.method.${snapshot.finalization.review_method}`)}` : ""}` : t("library.not_approved"),
+  extraMeta: `${t("document.last_final")}: ${snapshot.head.finalized_revision_id || "—"} · ${t("document.source_state")}: ${t(`document.source.${snapshot.source_freshness || "snapshot"}`)}`
+ });
  dialog.querySelector("[data-document-finalize]").disabled=!documentCanFinalize(editor);
  dialog.querySelector("[data-document-save]").disabled=editor.busy || editor.serverChanged;
  dialog.querySelector("[data-document-check]").disabled=editor.busy || editor.serverChanged;
@@ -6228,7 +6304,7 @@ function renderCollectionEditor() {
  <form id="collection-migrate"><label>${escapeHTML(t("workspace.thought_id"))}<input name="thought_id" required></label><label>${escapeHTML(t("workspace.target_topic"))}<input name="target" value="${escapeHTML(state.activeTopicId)}"></label><button class="tf-btn">${escapeHTML(t("workspace.preview_migration"))}</button></form><div id="collection-migration-preview"></div>
  <form id="collection-resource"><label>${escapeHTML(t("workspace.thought_id"))}<input name="thought_id" required></label><label>${escapeHTML(t("workspace.attachment"))}<input type="file" name="file" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md" required></label><button class="tf-btn">${escapeHTML(t("workspace.upload"))}</button></form><div id="collection-upload-result"></div>
  <form id="collection-snapshot"><label>${escapeHTML(t("workspace.thought_id"))}<input name="thought_id" required></label><label>${escapeHTML(t("workspace.revision"))}<input name="revision" required></label><label>${escapeHTML(t("workspace.finalization"))}<input name="finalization" required></label><label>${escapeHTML(t("workspace.name"))}<input name="title" required></label><button class="tf-btn">${escapeHTML(t("workspace.create_snapshot"))}</button></form>
- <form id="collection-convert"><select name="mode"><option value="aggregate">${escapeHTML(t("workspace.aggregate"))}</option></select><button class="tf-btn">${escapeHTML(t("workspace.preview_conversion"))}</button></form><div id="collection-convert-preview"></div>
+ <form id="collection-convert"><p class="tf-text-secondary">${escapeHTML(t("workspace.aggregate_frozen_notice"))}</p><select name="mode"><option value="aggregate">${escapeHTML(t("workspace.aggregate"))}</option></select><button class="tf-btn">${escapeHTML(t("workspace.preview_conversion"))}</button></form><div id="collection-convert-preview"></div>
  <button class="tf-btn" id="collection-activity">${escapeHTML(t("workspace.activity"))}</button><div id="collection-activity-list"></div><button class="tf-btn" id="collection-delete">${escapeHTML(t("workspace.delete_empty"))}</button>
  <div class="collection-actions"><button class="tf-btn" data-export-kind="delivery">${escapeHTML(t("workspace.export_delivery"))}</button><button class="tf-btn" data-export-kind="backup">${escapeHTML(t("workspace.export_backup"))}</button><label><input id="collection-private" type="checkbox">${escapeHTML(t("workspace.include_private"))}</label><button class="tf-btn" id="collection-rebuild">${escapeHTML(t("workspace.rebuild"))}</button></div><div id="collection-export-result"></div><form id="collection-import"><label>${escapeHTML(t("workspace.import_backup"))}<input name="file" type="file" accept=".zip" required></label><button class="tf-btn">${escapeHTML(t("workspace.import_backup"))}</button></form><div id="collection-management-error" role="alert"></div>`;
   const topic = state.activeTopicId;
@@ -6748,7 +6824,8 @@ async function renderDocumentSetWorkspace(id,data,topicEpoch,options={}){
  root.dataset.setRevision=rev;
  let savedPosition=null;try{savedPosition=JSON.parse(localStorage.getItem(`thoughtflow.documentset-reading.${id}`)||"null");}catch{}
  let key=state.route?.query?.member || (savedPosition?.revision===rev?savedPosition.member:"") || r.members[0]?.member_key;const selected=r.members.find(a=>a.member_key===key);if(!selected)throw new Error(t("workspace.entry_missing"));
- root.innerHTML=`<section class="tf-document-set"><div class="collection-toolbar"><h2>${escapeHTML(r.plan.profile.name)}</h2><label>${escapeHTML(t("docset.version"))}<select data-set-version>${data.revisions.map(v=>`<option value="${escapeHTML(v.set_revision_id)}" ${v.set_revision_id===rev?"selected":""}>${escapeHTML(v.set_revision_id)}${v.set_revision_id===h.finalized_set_revision?` · ${escapeHTML(t("docset.final"))}`:v.set_revision_id===h.working_set_revision?` · ${escapeHTML(t("docset.working"))}`:""}</option>`).join("")}</select></label></div><p>${escapeHTML(t("docset.level"))}: ${escapeHTML(h.finalized_set_revision===rev?h.finalization?.delivery_level:"working")} · ${escapeHTML(r.validation.semantic_status)}</p><div class="tf-set-actions"><button class="tf-btn" data-set-menu>${escapeHTML(t("workspace.catalog"))}</button><button class="tf-btn" data-set-finalize ${h.working_set_revision!==rev?"disabled":""}>${escapeHTML(t("docset.finalize"))}</button>${["delivery","diagnostic","backup"].map(kind=>`<button class="tf-btn" data-set-export="${kind}">${escapeHTML(t(`docset.export.${kind}`))}</button>`).join("")}${r.plan.profile.purpose==="engineering-design-v1"?`<button class="tf-btn" data-set-handoff ${h.finalized_set_revision!==rev?"disabled":""}>${escapeHTML(t("design.handoff"))}</button>`:""}<a class="tf-btn" href="${escapeHTML(buildRouteHash("topics",{topicId:id},{tab:"documents",references:"1"}))}">${escapeHTML(t("docset.references"))}</a></div><div class="collection-reader"><nav data-set-nav><ul>${r.members.map(a=>`<li><a href="${escapeHTML(setRoute(id,rev,a.member_key))}" ${a.member_key===key?'aria-current="page"':""}>${escapeHTML(a.contract.title)}</a></li>`).join("")}</ul></nav><article><div class="tf-set-actions"><button class="tf-btn" data-set-prev>${escapeHTML(t("workspace.previous"))}</button><button class="tf-btn" data-set-next>${escapeHTML(t("workspace.next"))}</button><button class="tf-btn" data-set-copy>${escapeHTML(t("workspace.copy_link"))}</button><button class="tf-btn" data-set-edit>${escapeHTML(t("document.open"))}</button></div><div class="markdown-rendered" data-set-body data-member="${escapeHTML(key)}" data-section="${escapeHTML(state.route?.query?.section||"")}"></div></article></div><details><summary>${escapeHTML(t("docset.shared"))}</summary><pre>${escapeHTML(JSON.stringify(r.plan.shared_design,null,2))}</pre></details><details><summary>${escapeHTML(t("docset.report"))}</summary><ul>${(r.validation.issues||[]).map(issue=>`<li>${escapeHTML(issue.message)} ${(issue.locations||[]).map(location=>`<a href="${escapeHTML(setRoute(id,rev,location.member_key,location.section))}">${escapeHTML(location.member_key)} · ${escapeHTML(location.section)}</a><blockquote>${escapeHTML(location.evidence||"")}</blockquote>`).join("")}</li>`).join("")}</ul><pre>${escapeHTML(JSON.stringify(r.validation,null,2))}</pre></details><form data-set-search><input type="search" name="q" required aria-label="${escapeHTML(t("workspace.search"))}"><button class="tf-btn">${escapeHTML(t("workspace.search"))}</button></form><div data-set-results></div></section>`;
+ const deliveryLevel = h.finalized_set_revision===rev && h.finalization?.delivery_level ? h.finalization.delivery_level : "ready_for_use";
+ root.innerHTML=`<section class="tf-document-set"><div class="collection-toolbar"><h2>${escapeHTML(r.plan.profile.name)}</h2><label>${escapeHTML(t("docset.version"))}<select data-set-version>${data.revisions.map(v=>`<option value="${escapeHTML(v.set_revision_id)}" ${v.set_revision_id===rev?"selected":""}>${escapeHTML(v.set_revision_id)}${v.set_revision_id===h.finalized_set_revision?` · ${escapeHTML(t("docset.final"))}`:v.set_revision_id===h.working_set_revision?` · ${escapeHTML(t("docset.working"))}`:""}</option>`).join("")}</select></label></div>${renderLifecycleStatusBanner({savedLabel:h.finalized_set_revision===rev?t("library.state.finalized"):t("library.state.working"),revisionId:rev,validationLabel:r.validation.semantic_status,approvalLabel:h.finalized_set_revision===rev?(h.finalization?.delivery_level||t("document.ready_for_use")):t("library.not_approved")})}<div class="tf-set-actions"><button class="tf-btn" data-set-menu>${escapeHTML(t("workspace.catalog"))}</button><select data-set-delivery aria-label="${escapeHTML(t("lifecycle.approval"))}" ${h.working_set_revision!==rev?"disabled":""}><option value="proposal" ${deliveryLevel==="proposal"?"selected":""}>${escapeHTML(t("document.proposal"))}</option><option value="ready_for_use" ${deliveryLevel==="ready_for_use"?"selected":""}>${escapeHTML(t("document.ready_for_use"))}</option></select><button class="tf-btn" data-set-finalize ${h.working_set_revision!==rev?"disabled":""}>${escapeHTML(t("docset.finalize"))}</button>${["delivery","diagnostic","backup"].map(kind=>`<button class="tf-btn" data-set-export="${kind}">${escapeHTML(t(`docset.export.${kind}`))}</button>`).join("")}${r.plan.profile.purpose==="engineering-design-v1"?`<button class="tf-btn" data-set-handoff ${h.finalized_set_revision!==rev?"disabled":""}>${escapeHTML(t("design.handoff"))}</button>`:""}<a class="tf-btn" href="${escapeHTML(buildRouteHash("topics",{topicId:id},{tab:"documents",references:"1"}))}">${escapeHTML(t("docset.references"))}</a></div><div class="collection-reader"><nav data-set-nav><ul>${r.members.map(a=>`<li><a href="${escapeHTML(setRoute(id,rev,a.member_key))}" ${a.member_key===key?'aria-current="page"':""}>${escapeHTML(a.contract.title)}</a></li>`).join("")}</ul></nav><article><div class="tf-set-actions"><button class="tf-btn" data-set-prev>${escapeHTML(t("workspace.previous"))}</button><button class="tf-btn" data-set-next>${escapeHTML(t("workspace.next"))}</button><button class="tf-btn" data-set-copy>${escapeHTML(t("workspace.copy_link"))}</button><button class="tf-btn" data-set-edit>${escapeHTML(t("document.open"))}</button></div><div class="markdown-rendered" data-set-body data-member="${escapeHTML(key)}" data-section="${escapeHTML(state.route?.query?.section||"")}"></div></article></div><details><summary>${escapeHTML(t("docset.shared"))}</summary><pre>${escapeHTML(JSON.stringify(r.plan.shared_design,null,2))}</pre></details><details><summary>${escapeHTML(t("docset.report"))}</summary><ul>${(r.validation.issues||[]).map(issue=>`<li>${escapeHTML(issue.message)} ${(issue.locations||[]).map(location=>`<a href="${escapeHTML(setRoute(id,rev,location.member_key,location.section))}">${escapeHTML(location.member_key)} · ${escapeHTML(location.section)}</a><blockquote>${escapeHTML(location.evidence||"")}</blockquote>`).join("")}</li>`).join("")}</ul><pre>${escapeHTML(JSON.stringify(r.validation,null,2))}</pre></details><form data-set-search><input type="search" name="q" required aria-label="${escapeHTML(t("workspace.search"))}"><button class="tf-btn">${escapeHTML(t("workspace.search"))}</button></form><div data-set-results></div></section>`;
  const previous=documentSetRenderContext;documentSetRenderContext={id,revision:rev,member:key,keys:new Set(r.members.map(a=>a.member_key))};try{root.querySelector("[data-set-body]").innerHTML=renderObjectMarkdown(selected.body,selected.document_id,selected.resource_bindings?.bindings||[]);}finally{documentSetRenderContext=previous;}
  const setBody=root.querySelector("[data-set-body]");const headingIDs=new Map();setBody.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach(heading=>{const base=heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu,"").trim().replace(/[\s_]+/g,"-")||"section";const n=headingIDs.get(base)||0;headingIDs.set(base,n+1);heading.id=n?`${base}-${n}`:base;});
  const headings=[...setBody.querySelectorAll("h1,h2,h3,h4,h5,h6")];if(headings.length){const toc=document.createElement("details");toc.className="collection-toc";toc.innerHTML=`<summary>${escapeHTML(t("workspace.sections"))}</summary>${headings.map(heading=>`<p><a href="${escapeHTML(setRoute(id,rev,key,heading.id))}">${escapeHTML(heading.textContent)}</a></p>`).join("")}`;setBody.prepend(toc);}
@@ -6763,7 +6840,7 @@ async function renderDocumentSetWorkspace(id,data,topicEpoch,options={}){
  root.querySelector("[data-set-menu]").onclick=()=>{const nav=root.querySelector("[data-set-nav]");nav.hidden=!nav.hidden;};
  root.querySelector("[data-set-copy]").onclick=()=>token()&&copyText(`${window.location.origin}${window.location.pathname||"/"}${setRoute(id,rev,key,section||"")}`);
  root.querySelector("[data-set-edit]").onclick=()=>token()&&openDocumentEditor(selected.document_id).catch(error=>toast(error.message));
- root.querySelector("[data-set-finalize]").onclick=async()=>{if(!token())return;try{await api(`/api/document-sets/${encodeURIComponent(id)}/finalizations`,{method:"POST",body:JSON.stringify({operation_id:crypto.randomUUID(),expected_generation:h.generation,set_revision_id:rev,set_revision_hash:r.set_revision_hash,approved_by:"workspace user",delivery_level:"ready_for_use"})});if(token())navigateHash(setRoute(id,rev,key),{force:true});}catch(error){toast(error.message);}};
+ root.querySelector("[data-set-finalize]").onclick=async()=>{if(!token())return;try{await api(`/api/document-sets/${encodeURIComponent(id)}/finalizations`,{method:"POST",body:JSON.stringify({operation_id:crypto.randomUUID(),expected_generation:h.generation,set_revision_id:rev,set_revision_hash:r.set_revision_hash,approved_by:"workspace user",delivery_level:root.querySelector("[data-set-delivery]")?.value || "ready_for_use"})});if(token())navigateHash(setRoute(id,rev,key),{force:true});}catch(error){toast(error.message);}};
  root.querySelectorAll("[data-set-export]").forEach(button=>{button.onclick=async()=>{if(!token())return;button.disabled=true;try{const publicAuthorized=r.plan.profile.purpose==="engineering-design-v1"&&button.dataset.setExport==="delivery";if(publicAuthorized&&!window.confirm(t("design.public_notice")))return;const response=await fetch(`/api/document-sets/${encodeURIComponent(id)}/exports`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({operation_id:crypto.randomUUID(),expected_generation:h.generation,set_revision_id:rev,kind:button.dataset.setExport,public_authorized:publicAuthorized})});if(!response.ok)throw new Error(`${response.status}: ${await response.text()}`);const blob=await response.blob();if(!token())return;const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`${id}-${button.dataset.setExport}.zip`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){if(token())toast(error.message);}finally{if(token())button.disabled=false;}};});
  const handoff=root.querySelector("[data-set-handoff]");if(handoff)handoff.onclick=()=>{if(token())openDesignHandoff(id,rev,h.generation,token);};
  root.querySelector("[data-set-search]").onsubmit=async event=>{event.preventDefault();const epoch=++setSearchEpoch;try{const results=await api(`/api/document-sets/${encodeURIComponent(id)}/search?${new URLSearchParams({set_revision:rev,q:event.target.q.value})}`);if(!token()||epoch!==setSearchEpoch)return;root.querySelector("[data-set-results]").innerHTML=results.map(a=>`<p><a href="${escapeHTML(setRoute(id,rev,a.member_key))}">${escapeHTML(a.contract.title)}</a></p>`).join("");}catch(error){if(token()&&epoch===setSearchEpoch)toast(error.message);}};
@@ -6820,13 +6897,15 @@ function openSavedSourcePicker({setsOnly=false}={}) {
       <form data-picker-search><input name="q" type="search" aria-label="${escapeHTML(t("workspace_ui.filter_sources"))}" placeholder="${escapeHTML(t("workspace_ui.filter_sources"))}"><button class="tf-btn" type="submit">${escapeHTML(t("search.submit"))}</button></form>
       <div data-picker-status role="status"></div><div data-picker-list></div><footer><button class="tf-btn" data-picker-previous type="button">${escapeHTML(t("library.previous_page"))}</button><span data-picker-page></span><button class="tf-btn" data-picker-next type="button">${escapeHTML(t("library.next_page"))}</button>${setsOnly?"":`<button class="tf-btn primary" data-picker-add type="button">${escapeHTML(t("workspace_ui.add_selected"))}</button>`}</footer>`;
     document.body.appendChild(dialog);
+    const returnFocus=document.activeElement;
+    let releaseFocusTrap=()=>{};
     const selected=new Map();let serial=0,page=1,query="",resolved=false;
     const finish=value=>{if(!resolved){resolved=true;resolve(value);}dialog.close();};
     dialog.querySelector("[data-close-picker]").onclick=()=>finish(null);
     const pickerHash=window.location.hash;
     const routeClose=()=>{if(window.location.hash!==pickerHash)finish(null);};
     window.addEventListener("hashchange",routeClose);
-    dialog.onclose=()=>{serial++;window.removeEventListener("hashchange",routeClose);if(!resolved)resolve(null);dialog.remove();};
+    dialog.onclose=()=>{serial++;window.removeEventListener("hashchange",routeClose);releaseFocusTrap();if(!resolved)resolve(null);dialog.remove();};
     const token=()=>dialog.isConnected&&dialog.open;
     const status=dialog.querySelector("[data-picker-status]");
     async function load(){
@@ -6865,7 +6944,9 @@ function openSavedSourcePicker({setsOnly=false}={}) {
       try{const batches=await Promise.all([...selected.values()].map(request=>api("/api/content-library/sources",{method:"POST",body:JSON.stringify(request)})));if(!token())return;await addToComposeSources(batches.flat());finish(true);}
       catch(error){if(token()){status.textContent=error.message;button.disabled=false;}}
     });
-    dialog.showModal();load();
+    dialog.showModal();
+    releaseFocusTrap=trapFocus(dialog,returnFocus);
+    load();
   });
 }
 

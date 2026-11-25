@@ -250,6 +250,11 @@
               <form id="search-form" class="search-form">
                 <input id="search-query" type="search" data-i18n-attr="search.query_placeholder" data-i18n-attr-target="placeholder" placeholder="Search thoughts">
                 <input id="search-tags" type="text" data-i18n-attr="search.tags_placeholder" data-i18n-attr-target="placeholder" placeholder="filter tags">
+                <select id="search-mode" data-i18n-attr="search.mode_label" data-i18n-attr-target="aria-label" aria-label="Search mode">
+                  <option value="keyword" selected data-i18n="search.mode.keyword">Keyword</option>
+                  <option value="hybrid" data-i18n="search.mode.hybrid">Hybrid</option>
+                  <option value="semantic" data-i18n="search.mode.semantic">Semantic</option>
+                </select>
                 <button class="tf-btn tf-btn-primary" type="submit" data-i18n="search.submit">Search</button>
                 <button class="tf-btn" id="reset-search" type="button" data-i18n="search.reset_filters">Reset filters</button>
               </form>
@@ -264,6 +269,7 @@
                 <button class="tf-btn" id="add-selected-compose" type="button" disabled data-i18n="search.add_selected">Add to compose</button>
                 <button class="tf-btn" id="clear-selected" type="button" disabled data-i18n="search.clear_selected">Clear</button>
               </div>
+              <div id="search-mode-notice" class="topic-meta" role="status" hidden></div>
               <div id="search-results" class="results-list"></div>
             </section>
           </section>
@@ -767,7 +773,7 @@ generation:
           <div class="tf-drawer-form-body tf-form stack-form">
             <label class="tf-form-item">
               <span class="tf-label" data-i18n="topics.create.name">Name</span>
-              <label><span data-i18n="workspace.mode">Topic mode</span><select id="topic-mode"><option value="collection" data-i18n="workspace.collection">Document collection</option><option value="aggregate" data-i18n="workspace.aggregate">Aggregate topic</option></select></label>
+              <label><span data-i18n="workspace.mode">Topic mode</span><select id="topic-mode"><option value="collection" selected data-i18n="workspace.collection">Document collection</option></select></label>
  <input id="topic-name" type="text" data-i18n-attr="topics.create.name_placeholder" data-i18n-attr-target="placeholder" placeholder="Name">
             </label>
             <label class="tf-form-item">
