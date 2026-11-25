@@ -71,6 +71,8 @@ func (m *Module) Setup(ctx context.Context, eventHub event.Hub, backgroundRoutin
 		return cd.WrapError(cd.Unexpected, err, "open workspace")
 	}
 	m.service = biz.NewService(ws, jobstore.New(ws.JobsPath), eventHub, backgroundRoutine, ai.NewExpandProvider(cfg.LLM), webfetch.NewFromConfig(cfg.Reader), thoughtlock.Default())
+	m.service.SetEnabled(cfg.Expander.Enabled)
+	m.service.SetSkipPolicy(cfg.Expander.SkipImported, cfg.Expander.SkipManagedSetMembers)
 	if cfg.Expander.PipelineTimeout > 0 {
 		m.service.SetPipelineTimeout(cfg.Expander.PipelineTimeout)
 	}
@@ -89,7 +91,9 @@ func (m *Module) Setup(ctx context.Context, eventHub event.Hub, backgroundRoutin
 		return svc
 	})
 	setCurrent(m.service)
-	eventHub.Subscribe(models.EventThoughtRefined, m.service)
+	if cfg.Expander.Enabled {
+		eventHub.Subscribe(models.EventThoughtRefined, m.service)
+	}
 	return nil
 }
 

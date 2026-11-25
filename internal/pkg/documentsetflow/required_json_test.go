@@ -41,7 +41,7 @@ func testSetRequiredJSONWithWire(t *testing.T, wire string) {
 			ResponseFormat json.RawMessage            `json:"text"`
 			Messages       []struct{ Content string } `json:"input"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 2 || len(req.Messages) > 3 {
 			t.Error("invalid LLM request", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -61,7 +61,7 @@ func testSetRequiredJSONWithWire(t *testing.T, wire string) {
 			t.Error("archive inherited the conversation fallback decision")
 		}
 		var result any
-		system, input := req.Messages[0].Content, req.Messages[1].Content
+		system, input := req.Messages[0].Content, req.Messages[len(req.Messages)-1].Content
 		switch {
 		case strings.HasPrefix(system, "Plan a coordinated"):
 			plans.Add(1)
@@ -73,7 +73,11 @@ func testSetRequiredJSONWithWire(t *testing.T, wire string) {
 			}
 			var source ai.DocumentSourceContext
 			profileJSON := strings.SplitN(strings.TrimPrefix(input, "Profile JSON:\n"), "\n\nParameters JSON:", 2)[0]
-			sourceParts := strings.SplitN(input, "\n\nSource context JSON:\n", 2)
+			sourceLabel := "\n\nSource context JSON:\n"
+			if len(req.Messages) == 3 {
+				sourceLabel = "\n\nMember task context JSON:\n"
+			}
+			sourceParts := strings.SplitN(input, sourceLabel, 2)
 			if len(sourceParts) != 2 || json.Unmarshal([]byte(profileJSON), &profile) != nil || json.Unmarshal([]byte(strings.SplitN(sourceParts[1], "\n\nPrevious draft JSON:", 2)[0]), &source) != nil {
 				t.Error("invalid generation payload")
 				w.WriteHeader(http.StatusBadRequest)

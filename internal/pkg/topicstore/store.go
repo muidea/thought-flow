@@ -170,7 +170,7 @@ func (s *Store) create(ctx context.Context, id string, req models.TopicCreateReq
 		return models.Topic{}, err
 	}
 	topic := models.Topic{
-		SchemaVersion: 2, Mode: mode, Generation: 1, SearchPolicy: req.SearchPolicy, LastOperationID: req.OperationID,
+		SchemaVersion: 2, Mode: mode, ManagedDocumentSet: id != "" && req.ManagedDocumentSet, Generation: 1, SearchPolicy: req.SearchPolicy, LastOperationID: req.OperationID,
 		ID:          slug,
 		Name:        name,
 		Slug:        slug,

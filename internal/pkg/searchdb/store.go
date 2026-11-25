@@ -1171,10 +1171,11 @@ func (s *Store) Search(ctx context.Context, query models.SearchQuery) (models.Se
 	}
 	items = items[start:end]
 	return models.SearchResponse{
-		Items:    items,
-		Page:     page,
-		PageSize: pageSize,
-		Total:    total,
+		Items:          items,
+		Page:           page,
+		PageSize:       pageSize,
+		Total:          total,
+		SemanticActive: useVector,
 	}, nil
 }
 

@@ -826,9 +826,11 @@ func (s *Service) handleSearch(ctx context.Context, res http.ResponseWriter, req
 	if limit <= 0 {
 		limit = 20
 	}
+	requestedMode := normalizeSearchMode(query.Get("mode"))
+	effectiveMode := requestedMode
 	searchQuery := models.SearchQuery{
 		Query:             query.Get("q"),
-		Mode:              "keyword",
+		Mode:              requestedMode,
 		Scope:             strings.TrimSpace(query.Get("scope")),
 		TopicID:           strings.TrimSpace(query.Get("topic_id")),
 		Tags:              splitCSV(query.Get("tags")),
@@ -849,13 +851,40 @@ func (s *Service) handleSearch(ctx context.Context, res http.ResponseWriter, req
 		ctx, release = objectlocation.For(s.workspace.RootPath).NamespaceRead(ctx)
 		defer release()
 	}
+	if (requestedMode == "semantic" || requestedMode == "hybrid") && strings.TrimSpace(searchQuery.Query) != "" {
+		if status := s.searchService.RuntimeStatus(ctx); status.Vector.VectorRows == 0 {
+			searchQuery.Mode = "keyword"
+			effectiveMode = "keyword"
+		}
+	}
 	result, err := s.searchService.Search(ctx, searchQuery)
+	if err != nil && (searchQuery.Mode == "semantic" || searchQuery.Mode == "hybrid") {
+		searchQuery.Mode = "keyword"
+		effectiveMode = "keyword"
+		result, err = s.searchService.Search(ctx, searchQuery)
+	}
 	if err != nil {
 		writeError(res, req, http.StatusInternalServerError, "thoughtflow.search.query_failed", err.Error())
 		return
 	}
+	if (effectiveMode == "hybrid" || effectiveMode == "semantic") && strings.TrimSpace(searchQuery.Query) != "" && !result.SemanticActive {
+		effectiveMode = "keyword"
+	}
 	view := s.buildSearchResultView(ctx, searchQuery, result)
+	view.Mode = requestedMode
+	view.EffectiveMode = effectiveMode
 	writeJSON(res, req, http.StatusOK, view)
+}
+
+func normalizeSearchMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hybrid":
+		return "hybrid"
+	case "semantic":
+		return "semantic"
+	default:
+		return "keyword"
+	}
 }
 
 // buildSearchResultView narrows the internal SearchResponse down to
@@ -1225,6 +1254,18 @@ func (s *Service) handleListTopics(ctx context.Context, res http.ResponseWriter,
 		writeError(res, req, http.StatusInternalServerError, "thoughtflow.topic.list_failed", err.Error())
 		return
 	}
+	includeManagedSets := req != nil && req.URL.Query().Get("include_managed_sets") == "1"
+	if !includeManagedSets && s.workspace != nil {
+		library := contentlibrary.New(s.workspace.RootPath)
+		filtered := make([]models.Topic, 0, len(topics))
+		for _, topic := range topics {
+			if library.IsManagedSetHost(topic) {
+				continue
+			}
+			filtered = append(filtered, topic)
+		}
+		topics = filtered
+	}
 	writeJSON(res, req, http.StatusOK, s.topicDisplay(ctx, topics))
 }
 
@@ -1234,6 +1275,7 @@ func (s *Service) handleCreateTopic(ctx context.Context, res http.ResponseWriter
 		writeError(res, req, http.StatusBadRequest, "thoughtflow.topic.invalid_json", err.Error())
 		return
 	}
+	request.ManagedDocumentSet = false
 	topic, err := s.topicService.CreateTopic(ctx, request)
 	if err != nil {
 		if errors.Is(err, objectlocation.ErrOperationConflict) || errors.Is(err, objectlocation.ErrConflict) {

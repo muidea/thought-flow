@@ -227,7 +227,17 @@ func (s *Service) Plan(ctx context.Context, session string, req PlanRequest) (ds
 		if s.opts.Planner == nil {
 			return ds.Plan{}, ds.ErrUnavailable
 		}
-		limited, cancel := context.WithTimeout(ai.WithRequiredJSON(ai.WithGenerationScope(ctx, req.OperationID)), time.Duration(p.Limits.WallSeconds)*time.Second)
+		var planUsage ai.GenerationUsage
+		limited, cancel := context.WithTimeout(
+			ai.WithGenerationUsageRecorder(
+				ai.WithCacheSession(
+					ai.WithRequiredJSON(ai.WithGenerationScope(ctx, req.OperationID)),
+					cacheSessionNamespace(set, session),
+				),
+				func(u ai.GenerationUsage) { planUsage = u },
+			),
+			time.Duration(p.Limits.WallSeconds)*time.Second,
+		)
 		defer cancel()
 		inputBytes := lenJSON(ai.DocumentSetPlanningInput(snapshot, p, previous))
 		if inputBytes > p.Limits.MaxInputBytes || inputBytes > p.Limits.MaxInputTokens || inputBytes > p.Limits.MaxContextBytes {
@@ -250,6 +260,7 @@ func (s *Service) Plan(ctx context.Context, session string, req PlanRequest) (ds
 		planningCall.OutputBytes = lenJSON(value)
 		planningCall.OutputTokens = planningCall.OutputBytes
 		planningCall.State = "completed"
+		applyCallUsage(planningCall, planUsage)
 		if planningCall.OutputBytes > p.Limits.MaxOutputBytes || planningCall.OutputTokens > p.Limits.MaxOutputTokens {
 			return ds.Plan{}, ds.ErrBudget
 		}
@@ -273,7 +284,7 @@ func (s *Service) Plan(ctx context.Context, session string, req PlanRequest) (ds
 	var catalogGen uint64
 	if req.SetID == "" {
 		name := ds.DisplayTitle(*shared, req.Name, p.Name)
-		_, e = ts.CreateWithID(ctx, set, models.TopicCreateRequest{Name: name, Description: strings.TrimSpace(shared.Inputs["goal"]), Mode: models.TopicModeCollection, OperationID: "create-" + req.OperationID, SearchPolicy: &models.TopicSearchPolicy{TopicGlobalVisible: true, OwnedThoughtsGlobalDefault: false}})
+		_, e = ts.CreateWithID(ctx, set, models.TopicCreateRequest{Name: name, Description: strings.TrimSpace(shared.Inputs["goal"]), Mode: models.TopicModeCollection, ManagedDocumentSet: true, OperationID: "create-" + req.OperationID, SearchPolicy: &models.TopicSearchPolicy{TopicGlobalVisible: true, OwnedThoughtsGlobalDefault: false}})
 		if e != nil {
 			return ds.Plan{}, e
 		}
@@ -464,11 +475,33 @@ func (s *Service) callStart(r *ds.Run, kind, key string, input any) (int, error)
 	}
 	return len(r.Calls) - 1, e
 }
+func cacheSessionNamespace(setID, captureSessionID string) string {
+	return "set:" + strings.TrimSpace(setID) + ":capture:" + strings.TrimSpace(captureSessionID)
+}
+
+func applyCallUsage(call *ds.Call, usage ai.GenerationUsage) {
+	if call == nil || (usage.RequestID == "" && usage.CacheSessionID == "" && !usage.InputTokensKnown && !usage.OutputTokensKnown && !usage.CachedTokensKnown && usage.CacheState == "") {
+		return
+	}
+	call.RequestID = usage.RequestID
+	call.CacheSessionID = usage.CacheSessionID
+	call.ActualInputTokens = usage.InputTokens
+	call.ActualOutputTokens = usage.OutputTokens
+	call.CachedInputTokens = usage.CachedInputTokens
+	call.CachedInputTokensKnown = usage.CachedTokensKnown
+	call.CacheState = usage.CacheState
+}
+
 func (s *Service) callDone(r *ds.Run, index int, value any, err error) error {
+	return s.callDoneWithUsage(r, index, value, err, ai.GenerationUsage{})
+}
+
+func (s *Service) callDoneWithUsage(r *ds.Run, index int, value any, err error, usage ai.GenerationUsage) error {
 	call := &r.Calls[index]
 	call.OutputBytes = lenJSON(value)
 	call.OutputTokens = call.OutputBytes
 	call.State = "completed"
+	applyCallUsage(call, usage)
 	if err != nil {
 		call.State = "uncertain"
 		call.Error = err.Error()
@@ -533,7 +566,13 @@ func (s *Service) execute(parent context.Context, id string) {
 		s.fail(&run, e)
 		return
 	}
-	ctx, cancel := context.WithTimeout(ai.WithRequiredJSON(ai.WithGenerationScope(parent, id)), time.Duration(run.Plan.Profile.Limits.WallSeconds)*time.Second)
+	ctx, cancel := context.WithTimeout(
+		ai.WithCacheSession(
+			ai.WithRequiredJSON(ai.WithGenerationScope(parent, id)),
+			cacheSessionNamespace(run.Plan.SetID, run.Plan.Capture.SessionID),
+		),
+		time.Duration(run.Plan.Profile.Limits.WallSeconds)*time.Second,
+	)
 	defer cancel()
 	if e = s.check(run.Plan); e != nil {
 		s.fail(&run, e)
@@ -723,8 +762,9 @@ func (s *Service) generate(ctx context.Context, run *ds.Run, m ds.PlanMember, de
 			upstream[key] = map[string]any{"document_id": member.DocumentID, "revision_id": revision, "body_hash": frozen.Revision.BodyHash, "body": frozen.Body}
 		}
 	}
-	contextBytes, _ := json.Marshal(map[string]any{"generation_policy": run.Plan.Profile.GenerationVersion, "purpose": run.Plan.Profile.Purpose, "scope": run.Plan.Shared.Scope, "obligations": run.Plan.Shared.Obligations, "questions": run.Plan.Shared.Questions, "profile": run.Plan.Profile.Hash, "plan_hash": run.Plan.Hash, "model_hash": run.ModelHash, "shared_design_hash": run.Plan.Shared.Hash, "member": m, "facts": facts, "relations": relations, "dependencies": deps, "upstream": upstream, "repair_issues": run.RepairIssues[m.Key]})
-	request := ai.DocumentGenerationRequest{Purpose: run.Plan.Profile.Purpose, Profile: profile, Parameters: run.Plan.Shared.Inputs, Context: ai.DocumentSourceContext{Title: m.Title, Summary: run.Plan.Shared.Inputs["goal"], Body: string(contextBytes)}}
+	sharedBytes, _ := json.Marshal(map[string]any{"generation_policy": run.Plan.Profile.GenerationVersion, "purpose": run.Plan.Profile.Purpose, "scope": run.Plan.Shared.Scope, "obligations": run.Plan.Shared.Obligations, "questions": run.Plan.Shared.Questions, "profile": run.Plan.Profile.Hash, "plan_hash": run.Plan.Hash, "model_hash": run.ModelHash, "shared_design_hash": run.Plan.Shared.Hash})
+	contextBytes, _ := json.Marshal(map[string]any{"member": m, "facts": facts, "relations": relations, "dependencies": deps, "upstream": upstream, "repair_issues": run.RepairIssues[m.Key]})
+	request := ai.DocumentGenerationRequest{Purpose: run.Plan.Profile.Purpose, SharedPrefix: string(sharedBytes), Profile: profile, Parameters: run.Plan.Shared.Inputs, Context: ai.DocumentSourceContext{Title: m.Title, Summary: run.Plan.Shared.Inputs["goal"], Body: string(contextBytes)}}
 	imported, e := s.markdownMember(*run, m.Key)
 	if e != nil {
 		return ds.Artifact{}, e

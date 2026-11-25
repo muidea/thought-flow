@@ -554,7 +554,25 @@ func (s *ScratchpadService) handleCaptureContextEnrichRequest(req captureContext
 	_, _ = s.updateSessionContextAt(sessionID, captureContextToScratchpad(result, contextBase), true, &latest.InputGeneration)
 }
 
+func captureCacheSessionNamespace(sp scratchpad.Scratchpad, fallbackSessionID string) string {
+	sid := strings.TrimSpace(sp.SessionID)
+	if sid == "" {
+		sid = strings.TrimSpace(fallbackSessionID)
+	}
+	if setID := strings.TrimSpace(sp.DocumentSetID); setID != "" {
+		return "set:" + setID + ":capture:" + sid
+	}
+	return "capture:" + sid
+}
+
 func (s *ScratchpadService) buildCaptureContextWithRetry(ctx context.Context, sessionID, contentAtSchedule string, req ai.CaptureContextRequest) (ai.CaptureContextResult, error) {
+	ns := "capture:" + strings.TrimSpace(sessionID)
+	if s != nil && s.store != nil {
+		if sp, err := s.store.Get(sessionID); err == nil {
+			ns = captureCacheSessionNamespace(sp, sessionID)
+		}
+	}
+	ctx = ai.WithCacheSession(ctx, ns)
 	ctx, cancel := ai.WithGenerationBudget(ctx, s.contextAI)
 	defer cancel()
 	var lastErr error
@@ -1400,8 +1418,9 @@ func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Sc
 	if generator == nil {
 		generator = ai.NewLocalRefineProvider()
 	}
+	genCtx := ai.WithCacheSession(ctx, captureCacheSessionNamespace(sp, sp.SessionID))
 	for attempt := 0; attempt <= s.maxRepairAttempts; attempt++ {
-		draft, err = generator.GenerateDocument(ctx, request)
+		draft, err = generator.GenerateDocument(genCtx, request)
 		if err != nil {
 			if !recoverableArchiveDocumentGenerationError(err) {
 				return scratchpad.ArchivePreview{}, fmt.Errorf("capture: generate archive document: %w", err)

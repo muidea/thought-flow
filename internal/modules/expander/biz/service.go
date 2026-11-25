@@ -16,9 +16,12 @@ import (
 	"thoughtflow/internal/pkg/jobstore"
 	"thoughtflow/internal/pkg/markdown"
 	"thoughtflow/internal/pkg/models"
+	"thoughtflow/internal/pkg/objectlocation"
 	"thoughtflow/internal/pkg/thoughtlock"
 	"thoughtflow/internal/pkg/webfetch"
 )
+
+var ErrDisabled = errors.New("expander is disabled")
 
 // Searcher is the surface the expander needs from the search
 // service. The production binding calls search.Current().Search();
@@ -60,7 +63,10 @@ type Service struct {
 
 	// timeout bounds the 4-way parallel pipeline. The default is
 	// 30s; deployments can raise it via SetPipelineTimeout.
-	timeout time.Duration
+	timeout               time.Duration
+	enabled               bool
+	skipImported          bool
+	skipManagedSetMembers bool
 }
 
 // expanderSessionID is the well-known lock holder for the expansion
@@ -86,16 +92,48 @@ const defaultExpandTimeout = 30 * time.Second
 // the first job runs.
 func NewService(workspace *models.Workspace, jobs *jobstore.Store, eventHub event.Hub, background task.BackgroundRoutine, provider ai.ExpandProvider, fetcher *webfetch.Fetcher, locker *thoughtlock.Locker) *Service {
 	return &Service{
-		runner:     jobstore.NewRunner(jobs),
-		workspace:  workspace,
-		jobs:       jobs,
-		eventHub:   eventHub,
-		background: background,
-		provider:   provider,
-		fetcher:    fetcher,
-		locker:     locker,
-		timeout:    defaultExpandTimeout,
+		runner:                jobstore.NewRunner(jobs),
+		workspace:             workspace,
+		jobs:                  jobs,
+		eventHub:              eventHub,
+		background:            background,
+		provider:              provider,
+		fetcher:               fetcher,
+		locker:                locker,
+		timeout:               defaultExpandTimeout,
+		enabled:               true,
+		skipImported:          true,
+		skipManagedSetMembers: true,
 	}
+}
+
+func (s *Service) SetEnabled(enabled bool) {
+	s.enabled = enabled
+}
+
+func (s *Service) SetSkipPolicy(skipImported, skipManagedSetMembers bool) {
+	s.skipImported = skipImported
+	s.skipManagedSetMembers = skipManagedSetMembers
+}
+
+func (s *Service) shouldSkipAutoExpand(thoughtID string) bool {
+	if !s.enabled {
+		return true
+	}
+	if s.workspace == nil || strings.TrimSpace(thoughtID) == "" {
+		return false
+	}
+	if s.skipManagedSetMembers {
+		if loc, err := objectlocation.For(s.workspace.RootPath).Lookup(thoughtID); err == nil && strings.TrimSpace(loc.ManagedSetID) != "" {
+			return true
+		}
+	}
+	if s.skipImported {
+		if thought, _, err := markdown.ReadThought(s.workspace.RootPath, thoughtID); err == nil && (thought.Source == models.ThoughtSourceImport || thought.MarkdownImport != nil) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetPipelineTimeout overrides the default 30s pipeline deadline.
@@ -157,7 +195,7 @@ func (s *Service) Notify(ev event.Event, result event.Result) {
 		}
 		return
 	}
-	if domainEvent.ResourceID != "" {
+	if domainEvent.ResourceID != "" && !s.shouldSkipAutoExpand(domainEvent.ResourceID) {
 		if _, err := s.ExpandAsync(domainEvent.ResourceID); err != nil {
 			// Best-effort: a failed dispatch is logged via the job
 			// failure path, no need to spam the result.
@@ -173,6 +211,9 @@ func (s *Service) Notify(ev event.Event, result event.Result) {
 // expansion. It returns the created job so the caller can surface
 // the job ID to clients that want to track the pipeline.
 func (s *Service) ExpandAsync(thoughtID string) (models.Job, error) {
+	if !s.enabled {
+		return models.Job{}, ErrDisabled
+	}
 	if strings.TrimSpace(thoughtID) == "" {
 		return models.Job{}, errors.New("thought id is required")
 	}

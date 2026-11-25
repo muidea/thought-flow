@@ -65,6 +65,7 @@ func (m *Module) Setup(ctx context.Context, eventHub event.Hub, backgroundRoutin
 		return cd.WrapError(cd.Unexpected, err, "open workspace")
 	}
 	m.service = biz.NewService(ws, jobstore.New(ws.JobsPath), topicstore.New(ws.RootPath, topicstore.WithWeaveProvider(ai.NewWeaveProvider(cfg.LLM))), eventHub, backgroundRoutine, ai.NewEmbeddingProvider(cfg.Embedding), searchmodule.Current(), nil)
+	m.service.SetAggregateAutoMatch(cfg.Topic.AggregateAutoMatch)
 	setCurrent(m.service)
 	eventHub.Subscribe("thought.refined", m.service)
 	for _, kind := range []string{"thought.restored", "thought.patched", "document.revision_created", "document.validation_completed", "document.finalized", "document.deleted", "thought.ownership_changed"} {

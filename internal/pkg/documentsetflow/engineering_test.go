@@ -81,12 +81,18 @@ func TestEngineeringGenerationPublicationHandoffAndRestore(t *testing.T) {
 	if len(g.requests) != len(plan.Members) {
 		t.Fatal("missing generator calls")
 	}
-	for _, req := range g.requests {
+	sharedPrefix := ""
+	for i, req := range g.requests {
 		if req.Purpose != ds.EngineeringPurpose {
 			t.Fatal("purpose not propagated")
 		}
-		if !strings.Contains(req.Context.Body, `"scope"`) || !strings.Contains(req.Context.Body, `"obligations"`) {
+		if !strings.Contains(req.SharedPrefix, `"scope"`) || !strings.Contains(req.SharedPrefix, `"obligations"`) {
 			t.Fatal("scope missing")
+		}
+		if i == 0 {
+			sharedPrefix = req.SharedPrefix
+		} else if req.SharedPrefix != sharedPrefix {
+			t.Fatalf("shared prefix diverged at member %d", i)
 		}
 		if req.Profile.Ref.ProfileID == "builtin.engineering-module" {
 			for _, text := range []string{"API-ORDER", "ENTITY-ORDER", "RULE-RECOVERY", "body_hash", "Order requests require authentication"} {

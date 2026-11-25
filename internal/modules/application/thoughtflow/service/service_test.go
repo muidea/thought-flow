@@ -411,6 +411,112 @@ func TestHandleSearchUsesKeywordModeForWebSearch(t *testing.T) {
 	}
 }
 
+func TestHandleSearchSupportsOptionalHybridAndSemanticModesWithFallback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ws := &models.Workspace{
+		ID:           "local",
+		RootPath:     root,
+		ThoughtsPath: filepath.Join(root, "thoughts"),
+		TopicsPath:   filepath.Join(root, "topics"),
+		RuntimePath:  filepath.Join(root, ".thoughtflow"),
+		JobsPath:     filepath.Join(root, ".thoughtflow", "jobs"),
+	}
+	for _, dir := range []string{ws.ThoughtsPath, ws.TopicsPath, ws.RuntimePath, ws.JobsPath} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s) error = %v", dir, err)
+		}
+	}
+	store, err := searchdb.Open(ctx, filepath.Join(ws.RuntimePath, "thoughtflow.duckdb"))
+	if err != nil {
+		t.Fatalf("Open(searchdb) error = %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 11, 25, 11, 35, 0, 0, time.UTC)
+	rgThought := searchHandlerThought("thought-rg", "rg usage", "thoughts/2026/11/thought-rg.md", now)
+	webThought := searchHandlerThought("thought-web", "semantic design", "thoughts/2026/11/thought-web.md", now.Add(time.Minute))
+	rgThought.Path, webThought.Path = "", ""
+	for _, thought := range []models.Thought{rgThought, webThought} {
+		if err := markdown.WriteThought(root, thought, models.ThoughtContent{AINotes: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.IndexThought(ctx, rgThought, models.ThoughtContent{Original: "rg finds keyword matches quickly"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.IndexThought(ctx, webThought, models.ThoughtContent{Original: "vector similarity retrieval note"}); err != nil {
+		t.Fatal(err)
+	}
+
+	service := &Service{
+		workspace:     ws,
+		searchService: searchbiz.NewService(ws, jobstore.New(ws.JobsPath), store, nil, nil, staticEmbeddingProvider{vector: []float64{1, 0, 0}, model: "test-embedding"}, filepath.Join(ws.RuntimePath, "thoughtflow.duckdb")),
+	}
+	decode := func(target string) models.SearchResultView {
+		res := httptest.NewRecorder()
+		service.handleSearch(ctx, res, httptest.NewRequest(http.MethodGet, target, nil))
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body = %s", target, res.Code, res.Body.String())
+		}
+		var env struct {
+			Data models.SearchResultView `json:"data"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		return env.Data
+	}
+
+	// Unsupported mode normalizes to keyword.
+	bogus := decode("/api/search?q=rg&mode=bogus")
+	if bogus.Mode != "keyword" || bogus.EffectiveMode != "keyword" || bogus.Total != 1 {
+		t.Fatalf("bogus mode view = %#v", bogus)
+	}
+
+	// Semantic / hybrid without indexed vectors fall back gracefully to keyword.
+	noVecSem := decode("/api/search?q=rg&mode=semantic")
+	if noVecSem.Mode != "semantic" || noVecSem.EffectiveMode != "keyword" || noVecSem.Total != 1 {
+		t.Fatalf("semantic fallback view = %#v", noVecSem)
+	}
+	noVecHyb := decode("/api/search?q=rg&mode=hybrid")
+	if noVecHyb.Mode != "hybrid" || noVecHyb.EffectiveMode != "keyword" || noVecHyb.Total != 1 {
+		t.Fatalf("hybrid fallback view = %#v", noVecHyb)
+	}
+
+	// Once embeddings exist, semantic and hybrid execute without fallback.
+	for _, rec := range []models.EmbeddingRecord{
+		{ThoughtID: rgThought.ID, Model: "test-embedding", Dimension: 3, Vector: []float64{0, 1, 0}, CreatedAt: now},
+		{ThoughtID: webThought.ID, Model: "test-embedding", Dimension: 3, Vector: []float64{1, 0, 0}, CreatedAt: now},
+	} {
+		if err := store.IndexEmbedding(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hyb := decode("/api/search?q=rg&mode=hybrid")
+	if hyb.Mode != "hybrid" || hyb.EffectiveMode != "hybrid" || hyb.Total < 1 {
+		t.Fatalf("hybrid active view = %#v", hyb)
+	}
+	sem := decode("/api/search?q=design&mode=semantic")
+	if sem.Mode != "semantic" || sem.EffectiveMode != "semantic" || len(sem.Results) < 1 || sem.Results[0].ThoughtID != webThought.ID {
+		t.Fatalf("semantic active view = %#v", sem)
+	}
+
+	// If vectors exist in storage but runtime embedding fails during hybrid search,
+	// effective_mode must report the actual keyword fallback instead of claiming hybrid.
+	service.searchService = searchbiz.NewService(ws, jobstore.New(ws.JobsPath), store, nil, nil, failingEmbeddingProvider{}, filepath.Join(ws.RuntimePath, "thoughtflow.duckdb"))
+	degradedHyb := decode("/api/search?q=rg&mode=hybrid")
+	if degradedHyb.Mode != "hybrid" || degradedHyb.EffectiveMode != "keyword" || degradedHyb.Total != 1 {
+		t.Fatalf("degraded hybrid view = %#v", degradedHyb)
+	}
+}
+
+type failingEmbeddingProvider struct{}
+
+func (failingEmbeddingProvider) Embed(context.Context, ai.EmbedRequest) (models.EmbeddingRecord, error) {
+	return models.EmbeddingRecord{}, errors.New("embedding upstream unavailable")
+}
+
 type staticEmbeddingProvider struct {
 	vector []float64
 	model  string

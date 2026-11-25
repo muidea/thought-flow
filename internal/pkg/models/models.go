@@ -624,10 +624,11 @@ type SearchResult struct {
 }
 
 type SearchResponse struct {
-	Items    []SearchResult `json:"items"`
-	Page     int            `json:"page"`
-	PageSize int            `json:"page_size"`
-	Total    int            `json:"total"`
+	Items          []SearchResult `json:"items"`
+	Page           int            `json:"page"`
+	PageSize       int            `json:"page_size"`
+	Total          int            `json:"total"`
+	SemanticActive bool           `json:"-"`
 }
 
 // SearchResultView is the Web-facing search response. Internal score
@@ -638,11 +639,13 @@ type SearchResponse struct {
 // JSON when no candidates were produced so clients do not have to
 // special-case empty slices.
 type SearchResultView struct {
-	Results    []SearchResultSummary   `json:"results"`
-	Candidates []SearchResultCandidate `json:"candidates,omitempty"`
-	Page       int                     `json:"page"`
-	PageSize   int                     `json:"page_size"`
-	Total      int                     `json:"total"`
+	Mode          string                  `json:"mode,omitempty"`
+	EffectiveMode string                  `json:"effective_mode,omitempty"`
+	Results       []SearchResultSummary   `json:"results"`
+	Candidates    []SearchResultCandidate `json:"candidates,omitempty"`
+	Page          int                     `json:"page"`
+	PageSize      int                     `json:"page_size"`
+	Total         int                     `json:"total"`
 }
 
 // SearchResultSummary is the per-result projection embedded in
@@ -690,25 +693,26 @@ type SearchResultCandidate struct {
 }
 
 type Topic struct {
-	ImportOperationID string             `json:"import_operation_id,omitempty" yaml:"import_operation_id,omitempty"`
-	SchemaVersion     int                `json:"schema_version" yaml:"schema_version"`
-	Mode              string             `json:"mode" yaml:"mode"`
-	Generation        uint64             `json:"generation" yaml:"generation"`
-	SearchPolicy      *TopicSearchPolicy `json:"search_policy,omitempty" yaml:"search_policy,omitempty"`
-	LastOperationID   string             `json:"last_operation_id,omitempty" yaml:"last_operation_id,omitempty"`
-	ID                string             `json:"id"`
-	Name              string             `json:"name"`
-	Slug              string             `json:"slug"`
-	Description       string             `json:"description,omitempty"`
-	Rules             TopicRule          `json:"rules"`
-	Outline           []OutlineNode      `json:"outline,omitempty"`
-	AutoWeave         bool               `json:"auto_weave"`
-	MemberCount       int                `json:"member_count"`
-	WordCount         int                `json:"word_count"`
-	LastActiveAt      *time.Time         `json:"last_active_at,omitempty"`
-	CreatedAt         time.Time          `json:"created_at"`
-	UpdatedAt         time.Time          `json:"updated_at"`
-	Members           []string           `json:"members,omitempty"`
+	ImportOperationID  string             `json:"import_operation_id,omitempty" yaml:"import_operation_id,omitempty"`
+	SchemaVersion      int                `json:"schema_version" yaml:"schema_version"`
+	Mode               string             `json:"mode" yaml:"mode"`
+	ManagedDocumentSet bool               `json:"managed_document_set,omitempty" yaml:"managed_document_set,omitempty"`
+	Generation         uint64             `json:"generation" yaml:"generation"`
+	SearchPolicy       *TopicSearchPolicy `json:"search_policy,omitempty" yaml:"search_policy,omitempty"`
+	LastOperationID    string             `json:"last_operation_id,omitempty" yaml:"last_operation_id,omitempty"`
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	Slug               string             `json:"slug"`
+	Description        string             `json:"description,omitempty"`
+	Rules              TopicRule          `json:"rules"`
+	Outline            []OutlineNode      `json:"outline,omitempty"`
+	AutoWeave          bool               `json:"auto_weave"`
+	MemberCount        int                `json:"member_count"`
+	WordCount          int                `json:"word_count"`
+	LastActiveAt       *time.Time         `json:"last_active_at,omitempty"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
+	Members            []string           `json:"members,omitempty"`
 }
 
 type TopicRule struct {
@@ -811,14 +815,15 @@ type TopicDocumentPatchHunk struct {
 }
 
 type TopicCreateRequest struct {
-	OperationID  string             `json:"operation_id,omitempty"`
-	Mode         string             `json:"mode,omitempty"`
-	SearchPolicy *TopicSearchPolicy `json:"search_policy,omitempty"`
-	Name         string             `json:"name"`
-	Description  string             `json:"description"`
-	Rules        TopicRule          `json:"rules"`
-	Outline      []OutlineNode      `json:"outline"`
-	AutoWeave    *bool              `json:"auto_weave,omitempty"`
+	OperationID        string             `json:"operation_id,omitempty"`
+	Mode               string             `json:"mode,omitempty"`
+	ManagedDocumentSet bool               `json:"managed_document_set,omitempty"`
+	SearchPolicy       *TopicSearchPolicy `json:"search_policy,omitempty"`
+	Name               string             `json:"name"`
+	Description        string             `json:"description"`
+	Rules              TopicRule          `json:"rules"`
+	Outline            []OutlineNode      `json:"outline"`
+	AutoWeave          *bool              `json:"auto_weave,omitempty"`
 }
 
 type TopicUpdateRequest struct {

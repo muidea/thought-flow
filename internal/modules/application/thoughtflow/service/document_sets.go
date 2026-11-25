@@ -1,8 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"fmt"
 	mcevent "github.com/muidea/magicCommon/event"
 	"thoughtflow/internal/pkg/ai"
+	"thoughtflow/internal/pkg/contentlibrary"
 	"thoughtflow/internal/pkg/documentprofile"
 	ds "thoughtflow/internal/pkg/documentset"
 	"thoughtflow/internal/pkg/documentsetflow"
@@ -142,7 +145,7 @@ func (s *Service) captureSetSnapshotUnderLease(id string, underLease bool) (ds.C
 func (s *Service) registerDocumentSetRoutes() {
 	s.registry.AddHandler("/api/thoughts/:id/document-conversions", "POST", s.handleDocumentConversion)
 	s.registry.AddHandler("/api/thoughts/:id/document-conversions", "GET", s.handleDocumentConversion)
-	for _, route := range [][2]string{{"GET", "/api/document-set-profiles"}, {"POST", "/api/document-set-profiles"}, {"POST", "/api/capture/sessions/:id/document-set-plans"}, {"POST", "/api/capture/sessions/:id/document-set-markdown-previews"}, {"POST", "/api/capture/sessions/:id/document-set-runs"}, {"GET", "/api/document-set-runs"}, {"GET", "/api/document-set-runs/:id"}, {"POST", "/api/document-set-runs/:id/cancel"}, {"POST", "/api/document-set-runs/:id/retry"}, {"POST", "/api/document-set-runs/:id/recover"}, {"GET", "/api/document-sets/:id"}, {"GET", "/api/document-sets/:id/revisions/:revision"}, {"GET", "/api/document-sets/:id/members/:key/content"}, {"GET", "/api/document-sets/:id/search"}, {"POST", "/api/document-sets/:id/reviews"}, {"POST", "/api/document-sets/:id/finalizations"}, {"POST", "/api/document-sets/:id/exports"}, {"POST", "/api/document-sets/:id/handoff-previews"}, {"POST", "/api/document-sets/:id/handoff-exports"}, {"POST", "/api/document-set-imports"}} {
+	for _, route := range [][2]string{{"GET", "/api/document-set-profiles"}, {"POST", "/api/document-set-profiles"}, {"POST", "/api/capture/sessions/:id/document-set-plans"}, {"POST", "/api/capture/sessions/:id/document-set-markdown-previews"}, {"POST", "/api/capture/sessions/:id/document-set-runs"}, {"GET", "/api/document-set-runs"}, {"GET", "/api/document-set-runs/:id"}, {"POST", "/api/document-set-runs/:id/cancel"}, {"POST", "/api/document-set-runs/:id/retry"}, {"POST", "/api/document-set-runs/:id/recover"}, {"GET", "/api/document-sets/:id"}, {"GET", "/api/document-sets/:id/revisions/:revision"}, {"GET", "/api/document-sets/:id/members/:key/content"}, {"GET", "/api/document-sets/:id/search"}, {"POST", "/api/document-sets/:id/reopen-session"}, {"POST", "/api/document-sets/:id/reviews"}, {"POST", "/api/document-sets/:id/finalizations"}, {"POST", "/api/document-sets/:id/exports"}, {"POST", "/api/document-sets/:id/handoff-previews"}, {"POST", "/api/document-sets/:id/handoff-exports"}, {"POST", "/api/document-set-imports"}} {
 		s.registry.AddHandler(route[1], route[0], s.handleDocumentSet)
 	}
 }
@@ -342,6 +345,12 @@ func (s *Service) handleDocumentSet(ctx context.Context, w http.ResponseWriter, 
 			} else {
 				result, e = flow.Search(id, rev, r.URL.Query().Get("q"))
 			}
+		case "reopen-session":
+			if len(parts) != 4 || r.Method != http.MethodPost {
+				e = ds.ErrInvalid
+			} else {
+				result, e = s.reopenDocumentSetSession(ctx, id, r)
+			}
 		case "reviews":
 			var req documentsetflow.ReviewRequest
 			if e = decodeWorkspace(r, &req); e == nil {
@@ -486,4 +495,211 @@ func (s *Service) archiveDocumentSet(ctx context.Context, sp scratchpad.Scratchp
 		s.scratchpadSvc.NotifyContextUpdated(sp.SessionID)
 	}
 	return e
+}
+
+func (s *Service) reopenDocumentSetSession(ctx context.Context, setID string, r *http.Request) (map[string]any, error) {
+	if s.scratchpad == nil || s.documentSets == nil || s.workspace == nil {
+		return nil, ds.ErrUnavailable
+	}
+	if !documentstore.ValidID(setID) {
+		return nil, ds.ErrInvalid
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+	if err != nil {
+		return nil, ds.ErrInvalid
+	}
+	if len(rawBody) > (1 << 20) {
+		return nil, ds.ErrInvalid
+	}
+	var req struct {
+		SessionID   string `json:"session_id"`
+		Kind        string `json:"kind"`
+		Version     string `json:"version"`
+		SetRevision string `json:"set_revision"`
+	}
+	if len(bytes.TrimSpace(rawBody)) > 0 {
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			return nil, ds.ErrInvalid
+		}
+	}
+	sel := contentlibrary.Selection{
+		Kind: strings.TrimSpace(req.Kind),
+		ID:   strings.TrimSpace(req.Version),
+	}
+	if sel.ID == "" && strings.TrimSpace(req.SetRevision) != "" {
+		sel.Kind = "revision"
+		sel.ID = strings.TrimSpace(req.SetRevision)
+	}
+	if sel.Kind != "" && sel.Kind != "revision" && sel.Kind != "archive" {
+		return nil, ds.ErrInvalid
+	}
+	if (sel.Kind == "") != (sel.ID == "") {
+		return nil, ds.ErrInvalid
+	}
+
+	detail, err := contentlibrary.New(s.workspace.RootPath).Detail(ctx, setID, sel)
+	if err != nil {
+		return nil, err
+	}
+
+	var plan ds.Plan
+	if detail.Selection.Kind == "archive" {
+		run, err := s.documentSets.Store.Run(detail.Selection.ID)
+		if err != nil {
+			return nil, err
+		}
+		plan = run.Plan
+	} else {
+		rev, err := s.documentSets.Store.Read(setID, detail.Selection.ID)
+		if err != nil {
+			return nil, err
+		}
+		plan = rev.Plan
+	}
+
+	// BuildPlan strips raw conversation and confirmed facts from the public plan;
+	// read the private capture snapshot when available so prior evidence indices
+	// and confirmed facts remain intact for follow-up revisions.
+	captureSnapshot := plan.Capture
+	var privateCapture ds.CaptureSnapshot
+	if err := objectlocation.ReadJSON(s.workspace.RootPath, documentsetstore.Private(setID)+"/captures/"+plan.ID+".json", &privateCapture); err == nil {
+		if len(privateCapture.Messages) > 0 {
+			captureSnapshot.Messages = privateCapture.Messages
+		}
+		if len(privateCapture.ConfirmedFacts) > 0 {
+			captureSnapshot.ConfirmedFacts = privateCapture.ConfirmedFacts
+		}
+		if len(captureSnapshot.Sources.Sources) == 0 && len(privateCapture.Sources.Sources) > 0 {
+			captureSnapshot.Sources = privateCapture.Sources
+		}
+	}
+
+	profileRef := models.DocumentProfileRef{
+		ProfileID:   plan.Profile.ID,
+		Version:     plan.Profile.Version,
+		ContentHash: plan.Profile.Hash,
+	}
+	if prof, err := s.documentSets.ResolveProfile(plan.Profile.ID, plan.Profile.Version, plan.Profile.Hash); err == nil {
+		profileRef.Family = prof.CaptureDescriptor().Family
+	} else {
+		profileRef.Family = plan.Profile.CaptureDescriptor().Family
+	}
+	if profileRef.Family == "" {
+		profileRef.Family = "design"
+	}
+
+	var sourceLinks []string
+	var relatedThoughts []string
+	for _, src := range captureSnapshot.Sources.Sources {
+		switch src.Type {
+		case "url":
+			if link := strings.TrimSpace(src.Locator); link != "" {
+				sourceLinks = append(sourceLinks, link)
+			}
+		case "thought":
+			if tid := strings.TrimSpace(src.ResourceID); tid != "" {
+				relatedThoughts = append(relatedThoughts, tid)
+			}
+		}
+	}
+
+	summary := formatDocumentSetReopenSummary(setID, detail)
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID != "" && !documentstore.ValidID(sessionID) {
+		return nil, ds.ErrInvalid
+	}
+	if sessionID == "" {
+		sessionID = models.NewEventID(time.Now().UTC())
+	}
+	now := time.Now().UTC()
+	// Preserve prior capture messages at their original indices so carried-over
+	// confirmed fact/condition evidence remains valid across set revisions.
+	messages := make([]scratchpad.Message, 0, len(captureSnapshot.Messages)+1)
+	msgTime := plan.CreatedAt
+	if msgTime.IsZero() {
+		msgTime = now
+	}
+	for _, msg := range captureSnapshot.Messages {
+		messages = append(messages, scratchpad.Message{Role: msg.Role, Text: msg.Text, At: msgTime})
+	}
+	messages = append(messages, scratchpad.Message{Role: "ai", Text: summary, At: now})
+	sp := scratchpad.Scratchpad{
+		SessionID:       sessionID,
+		DocumentSetID:   setID,
+		Title:           detail.Title,
+		Messages:        messages,
+		ArchiveStrategy: scratchpad.ArchiveStrategyUpdate,
+		ArchiveIntent:   scratchpad.ArchiveIntentMenu,
+		SessionContext: scratchpad.SessionContext{
+			Topic:                   detail.Title,
+			Goal:                    strings.TrimSpace(detail.Description),
+			CandidateTitle:          detail.Title,
+			CandidateSummary:        summary,
+			CandidateBody:           summary,
+			ConfirmedFacts:          append([]string(nil), captureSnapshot.ConfirmedFacts...),
+			OpenQuestions:           append([]string(nil), detail.Questions...),
+			SourceLinks:             sourceLinks,
+			RelatedThoughtIDs:       relatedThoughts,
+			ArchiveIntent:           scratchpad.ArchiveIntentMenu,
+			ArchiveStrategy:         scratchpad.ArchiveStrategyUpdate,
+			CandidateDocumentFamily: profileRef.Family,
+			CandidateProfileID:      profileRef.ProfileID,
+			CandidateProfileVersion: profileRef.Version,
+			CandidateProfileKind:    "document_set",
+			FrozenSetProfile:        &profileRef,
+			ProfileExplicit:         true,
+			ProfileConfidence:       100,
+			ProfileMatchReason:      "inherited existing document set profile",
+			ArchiveReadiness:        "ready",
+		},
+	}
+
+	created, err := s.scratchpad.Update(sessionID, func(current *scratchpad.Scratchpad) error {
+		if current.SessionGeneration != 0 {
+			return ds.ErrConflict
+		}
+		*current = sp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"session_id": created.SessionID,
+		"scratchpad": created,
+		"set_id":     setID,
+		"selection":  detail.Selection,
+	}, nil
+}
+
+func formatDocumentSetReopenSummary(setID string, detail contentlibrary.Detail) string {
+	var b strings.Builder
+	title := strings.TrimSpace(detail.Title)
+	if title == "" {
+		title = setID
+	}
+	fmt.Fprintf(&b, "## %s\n\n", title)
+	fmt.Fprintf(&b, "- Set ID: `%s`\n", setID)
+	fmt.Fprintf(&b, "- Version: `%s:%s` (%s)\n", detail.Selection.Kind, detail.Selection.ID, detail.State)
+	if desc := strings.TrimSpace(detail.Description); desc != "" {
+		fmt.Fprintf(&b, "\n%s\n", desc)
+	}
+	if len(detail.Members) > 0 {
+		b.WriteString("\n### Members\n")
+		for _, m := range detail.Members {
+			role := strings.TrimSpace(m.Role)
+			if role != "" {
+				fmt.Fprintf(&b, "- %s (`%s` · %s)\n", firstNonEmpty(strings.TrimSpace(m.Title), m.Key), m.Key, role)
+			} else {
+				fmt.Fprintf(&b, "- %s (`%s`)\n", firstNonEmpty(strings.TrimSpace(m.Title), m.Key), m.Key)
+			}
+		}
+	}
+	if len(detail.Questions) > 0 {
+		b.WriteString("\n### Open Questions\n")
+		for _, q := range detail.Questions {
+			fmt.Fprintf(&b, "- %s\n", q)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

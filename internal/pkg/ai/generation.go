@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"mime"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/responses"
 	"thoughtflow/internal/pkg/models"
@@ -53,6 +56,55 @@ type generationScopeKey struct{}
 
 type requiredJSONKey struct{}
 
+type cacheSessionKey struct{}
+
+type generationUsageKey struct{}
+
+// GenerationUsage captures safe request/cache metadata and token telemetry for a
+// completed Responses call. When upstream omits cached token counts,
+// CachedTokensKnown remains false and CacheState is "unknown".
+type GenerationUsage struct {
+	RequestID         string
+	CacheSessionID    string
+	ResponseWire      string
+	InputTokens       int64
+	OutputTokens      int64
+	InputTokensKnown  bool
+	OutputTokensKnown bool
+	CachedInputTokens int64
+	CachedTokensKnown bool
+	CacheState        string // "unknown", "known_zero", "known_hit"
+}
+
+// WithCacheSession binds a logical cache namespace (e.g. capture/set identity)
+// to child generation calls so compatible gateways can reuse prompt cache and
+// account affinity without storing prompts or server-side conversation state.
+func WithCacheSession(ctx context.Context, namespace string) context.Context {
+	trimmed := strings.TrimSpace(namespace)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, cacheSessionKey{}, trimmed)
+}
+
+// WithGenerationUsageRecorder attaches a per-call usage callback for private
+// ledger persistence.
+func WithGenerationUsageRecorder(ctx context.Context, recorder func(GenerationUsage)) context.Context {
+	if recorder == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, generationUsageKey{}, recorder)
+}
+
+func (p *OpenAICompatibleProvider) cacheSessionID(namespace string) string {
+	trimmed := strings.TrimSpace(namespace)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("thoughtflow-cache-v1\n" + strings.TrimSpace(p.baseURL) + "\n" + strings.TrimSpace(p.chatModel) + "\n" + trimmed))
+	return "tf-sess-" + hex.EncodeToString(sum[:16])
+}
+
 // WithRequiredJSON requires native json_object support for this operation and
 // its child calls. It bypasses the ordinary conversation capability cache and
 // never retries without text.format. It does not change that cache.
@@ -91,10 +143,18 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 	requestID := models.NewEventID(time.Now())
 	var response *http.Response
 	var raw *http.Response
+	scope, _ := ctx.Value(generationScopeKey{}).(string)
+	requiredJSON, _ := ctx.Value(requiredJSONKey{}).(bool)
+	cacheNamespace, _ := ctx.Value(cacheSessionKey{}).(string)
+	cacheSessionID := p.cacheSessionID(cacheNamespace)
 	// Force zero SDK retries even if a caller supplies different request options.
 	opts = append(opts, option.WithMaxRetries(0), option.WithHeader("X-Request-ID", requestID),
 		option.WithHeader("Accept", "application/json"), option.WithJSONSet("stream", false),
 		option.WithResponseInto(&response), option.WithResponseBodyInto(&raw))
+	if cacheSessionID != "" {
+		opts = append(opts, option.WithHeader("Session-Id", cacheSessionID))
+		params.PromptCacheKey = openai.String(cacheSessionID)
+	}
 	_, err := p.client.Responses.New(ctx, params, opts...)
 	var result *responses.Response
 	var wire string
@@ -106,9 +166,10 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 			requestID = upstreamID
 		}
 	}
-	scope, _ := ctx.Value(generationScopeKey{}).(string)
-	requiredJSON, _ := ctx.Value(requiredJSONKey{}).(bool)
 	attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", params.Text.Format.OfJSONObject != nil, "json_required", requiredJSON}
+	if cacheSessionID != "" {
+		attrs = append(attrs, "cache_session_id", cacheSessionID)
+	}
 	if response != nil {
 		attrs = append(attrs, "status", response.StatusCode)
 		if mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err == nil {
@@ -161,6 +222,40 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 		slog.Warn("LLM generation returned incomplete output", append(attrs, "code", failure.Code)...)
 		return "", failure
 	}
+	inputKnown := result.Usage.JSON.InputTokens.Valid()
+	outputKnown := result.Usage.JSON.OutputTokens.Valid()
+	cachedKnown := result.Usage.JSON.InputTokensDetails.Valid() && result.Usage.InputTokensDetails.JSON.CachedTokens.Valid()
+	var cachedTokens int64
+	cacheState := "unknown"
+	if cachedKnown {
+		cachedTokens = result.Usage.InputTokensDetails.CachedTokens
+		if cachedTokens > 0 {
+			cacheState = "known_hit"
+		} else {
+			cacheState = "known_zero"
+		}
+	}
+	usage := GenerationUsage{
+		RequestID:         requestID,
+		CacheSessionID:    cacheSessionID,
+		ResponseWire:      wire,
+		InputTokens:       result.Usage.InputTokens,
+		OutputTokens:      result.Usage.OutputTokens,
+		InputTokensKnown:  inputKnown,
+		OutputTokensKnown: outputKnown,
+		CachedInputTokens: cachedTokens,
+		CachedTokensKnown: cachedKnown,
+		CacheState:        cacheState,
+	}
+	attrs = append(attrs,
+		"input_tokens", usage.InputTokens,
+		"input_tokens_known", usage.InputTokensKnown,
+		"output_tokens", usage.OutputTokens,
+		"output_tokens_known", usage.OutputTokensKnown,
+		"cached_input_tokens", usage.CachedInputTokens,
+		"cached_input_tokens_known", usage.CachedTokensKnown,
+		"cache_state", usage.CacheState,
+	)
 	if trace, ok := ctx.Value(jsonResponseTraceKey{}).(*jsonResponseTrace); ok {
 		status := 0
 		if response != nil {
@@ -170,6 +265,11 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 		trace.diagnostic.ResponseStatus = string(result.Status)
 		trace.diagnostic.PromptTokens = result.Usage.InputTokens
 		trace.diagnostic.CompletionTokens = result.Usage.OutputTokens
+		trace.diagnostic.CachedPromptTokens = usage.CachedInputTokens
+		trace.diagnostic.CachedTokensKnown = usage.CachedTokensKnown
+	}
+	if recorder, ok := ctx.Value(generationUsageKey{}).(func(GenerationUsage)); ok && recorder != nil {
+		recorder(usage)
 	}
 	slog.Info("LLM generation request completed", attrs...)
 	return content, nil

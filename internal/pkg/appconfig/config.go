@@ -95,6 +95,9 @@ type RefinerConfig struct {
 // remote chat models whose 400-800 character plan can take 30-90s.
 // PipelineTimeoutSeconds overrides the hard-coded default when > 0.
 type ExpanderConfig struct {
+	Enabled                bool
+	SkipImported           bool
+	SkipManagedSetMembers  bool
 	PipelineTimeoutSeconds int
 	PipelineTimeout        time.Duration
 }
@@ -111,8 +114,9 @@ type SearchConfig struct {
 }
 
 type TopicConfig struct {
-	AutoWeave        bool
-	MinSemanticScore float64
+	AutoWeave          bool
+	AggregateAutoMatch bool
+	MinSemanticScore   float64
 }
 
 type EventsConfig struct {
@@ -252,6 +256,11 @@ func defaultConfig() Config {
 			URLFetchTimeout:    30 * time.Second,
 			URLFetchTimeoutRaw: 30,
 		},
+		Expander: ExpanderConfig{
+			Enabled:               true,
+			SkipImported:          true,
+			SkipManagedSetMembers: true,
+		},
 		GitSync: GitSyncConfig{
 			Enabled:          true,
 			DebounceDuration: 5 * time.Second,
@@ -262,8 +271,9 @@ func defaultConfig() Config {
 			DefaultMode: "keyword",
 		},
 		Topic: TopicConfig{
-			AutoWeave:        true,
-			MinSemanticScore: 0.78,
+			AutoWeave:          true,
+			AggregateAutoMatch: false,
+			MinSemanticScore:   0.78,
 		},
 		Events: EventsConfig{
 			SSEHeartbeat:        20 * time.Second,
@@ -334,6 +344,9 @@ func applyFrameworkOverrides(cfg *Config, configDir string) {
 	cfg.Refiner.Concurrency = configInt(appConfig, "refiner.concurrency", cfg.Refiner.Concurrency)
 	cfg.Refiner.URLFetchTimeoutRaw = configInt(appConfig, "refiner.url_fetch_timeout_seconds", cfg.Refiner.URLFetchTimeoutRaw)
 	cfg.Refiner.URLFetchTimeout = time.Duration(cfg.Refiner.URLFetchTimeoutRaw) * time.Second
+	cfg.Expander.Enabled = configBool(appConfig, "expander.enabled", cfg.Expander.Enabled)
+	cfg.Expander.SkipImported = configBool(appConfig, "expander.skip_imported", cfg.Expander.SkipImported)
+	cfg.Expander.SkipManagedSetMembers = configBool(appConfig, "expander.skip_managed_set_members", cfg.Expander.SkipManagedSetMembers)
 	cfg.Expander.PipelineTimeoutSeconds = configInt(appConfig, "expander.pipeline_timeout_seconds", cfg.Expander.PipelineTimeoutSeconds)
 	cfg.Expander.PipelineTimeout = time.Duration(cfg.Expander.PipelineTimeoutSeconds) * time.Second
 	cfg.GitSync.Enabled = configBool(appConfig, "git_sync.enabled", cfg.GitSync.Enabled)
@@ -342,6 +355,7 @@ func applyFrameworkOverrides(cfg *Config, configDir string) {
 	cfg.Search.DuckDBPath = configString(appConfig, "search.duckdb_path", cfg.Search.DuckDBPath)
 	cfg.Search.DefaultMode = configString(appConfig, "search.default_mode", cfg.Search.DefaultMode)
 	cfg.Topic.AutoWeave = configBool(appConfig, "topic.auto_weave", cfg.Topic.AutoWeave)
+	cfg.Topic.AggregateAutoMatch = configBool(appConfig, "topic.aggregate_auto_match", cfg.Topic.AggregateAutoMatch)
 	cfg.Topic.MinSemanticScore = configFloat64(appConfig, "topic.min_semantic_score", cfg.Topic.MinSemanticScore)
 	cfg.Events.SSEHeartbeatSeconds = configInt(appConfig, "events.sse_heartbeat_seconds", cfg.Events.SSEHeartbeatSeconds)
 	cfg.Events.SSEHeartbeat = time.Duration(cfg.Events.SSEHeartbeatSeconds) * time.Second

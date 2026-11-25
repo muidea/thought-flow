@@ -67,7 +67,7 @@ func TestArchiveGenerationProtocolFailureIsPrivateAndExplicitRetryCanSaveDraft(t
 			Input []struct{ Content string }
 			Text  json.RawMessage
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Input) != 2 || string(request.Text) != `{"format":{"type":"json_object"}}` {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Input) < 2 || len(request.Input) > 3 || string(request.Text) != `{"format":{"type":"json_object"}}` {
 			t.Error("invalid archive generation request", err)
 			w.WriteHeader(400)
 			return
@@ -77,7 +77,7 @@ func TestArchiveGenerationProtocolFailureIsPrivateAndExplicitRetryCanSaveDraft(t
 			var profile struct {
 				Keys []string `json:"allowed_section_keys"`
 			}
-			input := strings.SplitN(strings.TrimPrefix(request.Input[1].Content, "Profile JSON:\n"), "\n\nParameters JSON:", 2)[0]
+			input := strings.SplitN(strings.TrimPrefix(request.Input[len(request.Input)-1].Content, "Profile JSON:\n"), "\n\nParameters JSON:", 2)[0]
 			if err := json.Unmarshal([]byte(input), &profile); err != nil || len(profile.Keys) == 0 {
 				t.Error("missing exact profile section keys", err)
 			}

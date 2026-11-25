@@ -131,6 +131,7 @@ func (s *Service) executeArchiveDraft(ctx context.Context, run *ds.Run) {
 		return
 	}
 	s.emit("document_set.progress", *run, "")
+	sharedBytes, _ := json.Marshal(map[string]any{"mode": "private_unapproved_design_draft", "instruction": "Extract and organize ALL existing user requirements and assistant design proposals from the frozen conversation into this role. Preserve concrete modules, interfaces, data, lifecycle and acceptance already discussed. Label assistant-originated or newly derived choices as proposals, unresolved choices as undecided. Do not replace existing designs with requests to reconfirm them. Do not claim confirmation, completed implementation, passed tests, authorization or readiness. Preserve remaining questions in the draft. Software delivery and document archive mechanics are distinct.", "capture": capture, "shared_design": run.Plan.Shared})
 	for _, member := range members {
 		if e = ctx.Err(); e != nil {
 			fail(e)
@@ -155,9 +156,9 @@ func (s *Service) executeArchiveDraft(ctx context.Context, run *ds.Run) {
 			fail(err)
 			return
 		}
-		material := map[string]any{"mode": "private_unapproved_design_draft", "instruction": "Extract and organize ALL existing user requirements and assistant design proposals from the frozen conversation into this role. Preserve concrete modules, interfaces, data, lifecycle and acceptance already discussed. Label assistant-originated or newly derived choices as proposals, unresolved choices as undecided. Do not replace existing designs with requests to reconfirm them. Do not claim confirmation, completed implementation, passed tests, authorization or readiness. Preserve remaining questions in the draft. Software delivery and document archive mechanics are distinct.", "capture": capture, "shared_design": run.Plan.Shared, "member": member, "upstream_drafts": run.Draft.Members}
+		material := map[string]any{"member": member, "upstream_drafts": run.Draft.Members}
 		raw, _ := json.Marshal(material)
-		request := ai.DocumentGenerationRequest{UnapprovedDraft: true, Purpose: run.Plan.Profile.Purpose, Profile: profile, Parameters: run.Plan.Shared.Inputs, Context: ai.DocumentSourceContext{Title: member.Title, Summary: run.Plan.Shared.Inputs["goal"], Body: string(raw)}}
+		request := ai.DocumentGenerationRequest{UnapprovedDraft: true, Purpose: run.Plan.Profile.Purpose, SharedPrefix: string(sharedBytes), Profile: profile, Parameters: run.Plan.Shared.Inputs, Context: ai.DocumentSourceContext{Title: member.Title, Summary: run.Plan.Shared.Inputs["goal"], Body: string(raw)}}
 		draft, err := boundedCall(ctx, s, run, "archive-draft", member.Key, request, func(ctx context.Context) (models.DocumentDraft, error) {
 			return s.opts.Generator.GenerateDocument(ctx, request)
 		})

@@ -25,15 +25,16 @@ import (
 )
 
 type Service struct {
-	workspace  *models.Workspace
-	jobs       *jobstore.Store
-	store      *topicstore.Store
-	eventHub   event.Hub
-	background task.BackgroundRoutine
-	embedder   ai.EmbeddingProvider
-	cache      EmbeddingCache
-	scratchpad ScratchpadProvider
-	compose    ComposeDraftProvider
+	workspace          *models.Workspace
+	jobs               *jobstore.Store
+	store              *topicstore.Store
+	eventHub           event.Hub
+	background         task.BackgroundRoutine
+	embedder           ai.EmbeddingProvider
+	cache              EmbeddingCache
+	scratchpad         ScratchpadProvider
+	compose            ComposeDraftProvider
+	aggregateAutoMatch bool
 }
 
 type EmbeddingCache interface {
@@ -60,15 +61,24 @@ type ComposeDraftProvider interface {
 
 func NewService(workspace *models.Workspace, jobs *jobstore.Store, store *topicstore.Store, eventHub event.Hub, background task.BackgroundRoutine, embedder ai.EmbeddingProvider, cache EmbeddingCache, scratchpadProvider ScratchpadProvider) *Service {
 	return &Service{
-		workspace:  workspace,
-		jobs:       jobs,
-		store:      store,
-		eventHub:   eventHub,
-		background: background,
-		embedder:   embedder,
-		cache:      cache,
-		scratchpad: scratchpadProvider,
+		workspace:          workspace,
+		jobs:               jobs,
+		store:              store,
+		eventHub:           eventHub,
+		background:         background,
+		embedder:           embedder,
+		cache:              cache,
+		scratchpad:         scratchpadProvider,
+		aggregateAutoMatch: true,
 	}
+}
+
+// SetAggregateAutoMatch toggles background automatic matching into legacy aggregate topics.
+func (s *Service) SetAggregateAutoMatch(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.aggregateAutoMatch = enabled
 }
 
 func (s *Service) ID() string {
@@ -104,7 +114,7 @@ func (s *Service) Notify(ev event.Event, result event.Result) {
 			_, _ = s.MatchScratchpadAsync(sessionID)
 		}
 	case models.EventThoughtPatched, models.EventThoughtRefined, models.EventSearchIndexUpdated:
-		if domainEvent.ResourceType == models.ResourceTypeThought && domainEvent.ResourceID != "" {
+		if s.aggregateAutoMatch && domainEvent.ResourceType == models.ResourceTypeThought && domainEvent.ResourceID != "" {
 			_, _ = s.MatchThoughtAsync(domainEvent.ResourceID)
 		}
 	case models.EventThoughtDeleted:

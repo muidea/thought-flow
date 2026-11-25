@@ -91,12 +91,18 @@ func TestCaptureArchiveDraftExtractsAssistantDesignWithoutApprovingIt(t *testing
 	if len(g.requests) != 6 {
 		t.Fatal("wrong draft call count", len(g.requests))
 	}
-	for _, request := range g.requests {
+	sharedPrefix := ""
+	for i, request := range g.requests {
 		if request.Profile.Ref.ProfileID == "builtin.engineering-module" && (!strings.Contains(request.Context.Body, `"member_key":"interfaces"`) || !strings.Contains(request.Context.Body, `"member_key":"storage"`)) {
 			t.Fatal("module draft missed fixed upstream contracts")
 		}
-		if !request.UnapprovedDraft || !strings.Contains(request.Context.Body, "PRIVATE-PROPOSAL-SOURCE") || !strings.Contains(request.Context.Body, "model_proposal") {
+		if !request.UnapprovedDraft || !strings.Contains(request.SharedPrefix, "PRIVATE-PROPOSAL-SOURCE") || !strings.Contains(request.SharedPrefix, "model_proposal") {
 			t.Fatal("generation did not receive complete classified conversation")
+		}
+		if i == 0 {
+			sharedPrefix = request.SharedPrefix
+		} else if request.SharedPrefix != sharedPrefix {
+			t.Fatalf("archive draft shared prefix diverged at member %d", i)
 		}
 	}
 	for _, f := range run.Plan.Shared.Facts {

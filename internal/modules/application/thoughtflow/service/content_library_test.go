@@ -101,13 +101,13 @@ func TestLegacyAutomaticTopicTitlesAreReadableWithoutRewritingMetadata(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, route := range []string{"/api/topics", "/api/topics/" + id, "/api/topics/" + id + "/catalog"} {
+	for _, route := range []string{"/api/topics", "/api/topics?include_managed_sets=1", "/api/topics/" + id, "/api/topics/" + id + "/catalog"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("GET", route, nil)
-		switch route {
-		case "/api/topics":
+		switch {
+		case strings.HasPrefix(route, "/api/topics?") || route == "/api/topics":
 			s.handleListTopics(ctx, rec, req)
-		case "/api/topics/" + id:
+		case route == "/api/topics/"+id:
 			s.handleGetTopic(ctx, rec, req)
 		default:
 			s.handleTopicWorkspace(ctx, rec, req)
@@ -120,6 +120,12 @@ func TestLegacyAutomaticTopicTitlesAreReadableWithoutRewritingMetadata(t *testin
 		}
 		var got models.Topic
 		if route == "/api/topics" {
+			var topics []models.Topic
+			if err = json.Unmarshal(response.Data, &topics); err != nil || len(topics) != 0 {
+				t.Fatal(route, string(response.Data), err)
+			}
+			continue
+		} else if route == "/api/topics?include_managed_sets=1" {
 			var topics []models.Topic
 			if err = json.Unmarshal(response.Data, &topics); err != nil || len(topics) != 1 {
 				t.Fatal(route, string(response.Data), err)
@@ -153,6 +159,91 @@ func TestLegacyAutomaticTopicTitlesAreReadableWithoutRewritingMetadata(t *testin
 	orphan := models.Topic{ID: "set-021eed33daea96cca6e3eb16", Name: "set-021eed33daea96cca6e3eb16", Mode: models.TopicModeCollection, Description: "订单恢复专题"}
 	if got := s.topicDisplay(ctx, orphan).(models.Topic); got.Name != orphan.Description || got.ID != orphan.ID {
 		t.Fatal("legacy fallback", got)
+	}
+}
+
+func TestListTopicsExcludesManagedDocumentSetHostsAndKeepsUserTopics(t *testing.T) {
+	s, run := savedLibraryFixture(t)
+	ctx := context.Background()
+	root, setID := s.workspace.RootPath, run.Plan.SetID
+	store := topicstore.New(root)
+	s.topicService = topicbiz.NewService(s.workspace, nil, store, nil, nil, nil, nil, nil)
+
+	// Attempting to spoof managed_document_set over POST /api/topics must be ignored.
+	createRec := httptest.NewRecorder()
+	s.handleCreateTopic(ctx, createRec, httptest.NewRequest("POST", "/api/topics", strings.NewReader(`{"name":"User Architecture Topic","mode":"collection","operation_id":"user-topic-op-1","managed_document_set":true}`)))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create topic status = %d body = %s", createRec.Code, createRec.Body.String())
+	}
+	var createEnv struct {
+		Data models.Topic `json:"data"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createEnv); err != nil {
+		t.Fatal(err)
+	}
+	userTopic := createEnv.Data
+	if userTopic.ManagedDocumentSet {
+		t.Fatalf("POST /api/topics accepted client managed_document_set=true")
+	}
+
+	// Link the auto-generated DocumentSet onto the user topic explicitly.
+	linkBody := fmt.Sprintf(`{"operation_id":"link-set-op-1","expected_generation":0,"entries":[{"set_id":%q,"policy":"latest_archive"}]}`, setID)
+	linkRec := httptest.NewRecorder()
+	s.handleContentLibrary(ctx, linkRec, httptest.NewRequest("PUT", "/api/topics/"+userTopic.ID+"/content-links", strings.NewReader(linkBody)))
+	if linkRec.Code != http.StatusOK {
+		t.Fatalf("link content status = %d body = %s", linkRec.Code, linkRec.Body.String())
+	}
+
+	// Default GET /api/topics returns ONLY the user topic, excluding the set-* host.
+	listRec := httptest.NewRecorder()
+	s.handleListTopics(ctx, listRec, httptest.NewRequest("GET", "/api/topics", nil))
+	var listEnv struct {
+		Data []models.Topic `json:"data"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listEnv); err != nil || listRec.Code != 200 {
+		t.Fatal(listRec.Code, listRec.Body.String(), err)
+	}
+	if len(listEnv.Data) != 1 || listEnv.Data[0].ID != userTopic.ID {
+		t.Fatalf("GET /api/topics = %#v, want only %q", listEnv.Data, userTopic.ID)
+	}
+
+	// Content library still discovers the DocumentSet.
+	libRec := httptest.NewRecorder()
+	s.handleContentLibrary(ctx, libRec, httptest.NewRequest("GET", "/api/content-library?kind=document_set", nil))
+	var libEnv struct {
+		Data contentlibrary.Result `json:"data"`
+	}
+	if err := json.Unmarshal(libRec.Body.Bytes(), &libEnv); err != nil || libRec.Code != 200 {
+		t.Fatal(libRec.Code, libRec.Body.String(), err)
+	}
+	if len(libEnv.Data.Items) != 1 || libEnv.Data.Items[0].ID != setID {
+		t.Fatalf("GET /api/content-library = %#v, want %q", libEnv.Data.Items, setID)
+	}
+
+	// Linked DocumentSet resolves inside the user topic's content-library.
+	topicLibRec := httptest.NewRecorder()
+	s.handleContentLibrary(ctx, topicLibRec, httptest.NewRequest("GET", "/api/topics/"+userTopic.ID+"/content-library", nil))
+	var topicLibEnv struct {
+		Data contentlibrary.TopicContent `json:"data"`
+	}
+	if err := json.Unmarshal(topicLibRec.Body.Bytes(), &topicLibEnv); err != nil || topicLibRec.Code != 200 {
+		t.Fatal(topicLibRec.Code, topicLibRec.Body.String(), err)
+	}
+	if len(topicLibEnv.Data.Sets) != 1 || topicLibEnv.Data.Sets[0].SetID != setID {
+		t.Fatalf("GET /api/topics/%s/content-library sets = %#v, want %q", userTopic.ID, topicLibEnv.Data.Sets, setID)
+	}
+
+	// Explicit include_managed_sets=1 surfaces both.
+	allRec := httptest.NewRecorder()
+	s.handleListTopics(ctx, allRec, httptest.NewRequest("GET", "/api/topics?include_managed_sets=1", nil))
+	var allEnv struct {
+		Data []models.Topic `json:"data"`
+	}
+	if err := json.Unmarshal(allRec.Body.Bytes(), &allEnv); err != nil || allRec.Code != 200 {
+		t.Fatal(allRec.Code, allRec.Body.String(), err)
+	}
+	if len(allEnv.Data) != 2 {
+		t.Fatalf("GET /api/topics?include_managed_sets=1 = %d items, want 2", len(allEnv.Data))
 	}
 }
 

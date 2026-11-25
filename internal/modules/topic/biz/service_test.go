@@ -1375,3 +1375,69 @@ func TestCollectionOutOfOrderDocumentEventsReadCurrentFacts(t *testing.T) {
 		t.Fatal(content, e)
 	}
 }
+
+func TestNotifySkipsAggregateAutoMatchWhenFrozen(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ws := topicTestWorkspace(root)
+	store := topicstore.New(root)
+	service := NewService(ws, jobstore.New(ws.JobsPath), store, nil, nil, nil, nil, nil)
+	service.SetAggregateAutoMatch(false)
+
+	aggTopic, err := store.Create(ctx, models.TopicCreateRequest{
+		Name: "Frozen Aggregate Topic",
+		Mode: models.TopicModeAggregate,
+		Rules: models.TopicRule{
+			Keywords: models.KeywordRule{Any: []string{"frozenkw"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(aggregate) error = %v", err)
+	}
+
+	thought := serviceTestThought("20261125-113500-froz", "Frozen match candidate")
+	content := models.ThoughtContent{Original: "This contains frozenkw for aggregate matching."}
+	if err := markdown.WriteThought(root, thought, content); err != nil {
+		t.Fatalf("WriteThought() error = %v", err)
+	}
+
+	domain := models.DomainEvent{
+		EventType:    models.EventThoughtRefined,
+		ResourceType: models.ResourceTypeThought,
+		ResourceID:   thought.ID,
+	}
+	service.Notify(event.NewEvent(models.EventThoughtRefined, "refiner", "#", event.NewHeader(), domain), nil)
+
+	afterNotify, err := store.Get(ctx, aggTopic.ID)
+	if err != nil {
+		t.Fatalf("Get(aggregate) error = %v", err)
+	}
+	if len(afterNotify.Members) != 0 {
+		t.Fatalf("expected frozen aggregate auto-match to skip thought.refined, got members = %v", afterNotify.Members)
+	}
+
+	// Explicit refresh remains available for legacy compatibility.
+	job, err := service.RefreshTopic(ctx, aggTopic.ID)
+	if err != nil {
+		t.Fatalf("RefreshTopic() error = %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var afterRefresh models.Topic
+	for time.Now().Before(deadline) {
+		afterRefresh, err = store.Get(ctx, aggTopic.ID)
+		if err != nil {
+			t.Fatalf("Get(aggregate) after refresh error = %v", err)
+		}
+		if len(afterRefresh.Members) == 1 {
+			break
+		}
+		currentJob, jobErr := service.jobs.Get(job.ID)
+		if jobErr == nil && (currentJob.Status == models.JobStatusSucceeded || currentJob.Status == models.JobStatusFailed) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(afterRefresh.Members) != 1 || afterRefresh.Members[0] != thought.ID {
+		t.Fatalf("expected explicit RefreshTopic to keep working, got members = %v", afterRefresh.Members)
+	}
+}

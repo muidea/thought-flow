@@ -20,12 +20,14 @@ func boundedCall[T any](ctx context.Context, s *Service, run *ds.Run, kind, key 
 		if e != nil {
 			return value, e
 		}
+		var usage ai.GenerationUsage
+		callCtx := ai.WithGenerationUsageRecorder(ctx, func(u ai.GenerationUsage) { usage = u })
 		var err error
-		value, err = call(ctx)
+		value, err = call(callCtx)
 		if err != nil && (kind == "member" || kind == "archive-draft") {
 			err, _ = s.persistJSONFailure(run.Plan.SetID, run.ID, "generation", err)
 		}
-		if e = s.callDone(run, index, value, err); e == nil {
+		if e = s.callDoneWithUsage(run, index, value, err, usage); e == nil {
 			return value, nil
 		}
 		if err == nil || !ai.CanAutomaticallyRetry(e) || attempt == 2 {

@@ -311,16 +311,23 @@ type MemberProgress struct {
 	Error string `json:"error,omitempty"`
 }
 type Call struct {
-	ID              string `json:"id"`
-	Kind            string `json:"kind"`
-	Member          string `json:"member_key,omitempty"`
-	State           string `json:"state"` // running, completed, failed, uncertain
-	InputTokens     int    `json:"input_tokens_upper_bound"`
-	OutputTokens    int    `json:"output_tokens_upper_bound"`
-	TokensEstimated bool   `json:"tokens_estimated"`
-	InputBytes      int    `json:"input_bytes"`
-	OutputBytes     int    `json:"output_bytes"`
-	Error           string `json:"error,omitempty"`
+	ID                     string `json:"id"`
+	Kind                   string `json:"kind"`
+	Member                 string `json:"member_key,omitempty"`
+	State                  string `json:"state"` // running, completed, failed, uncertain
+	InputTokens            int    `json:"input_tokens_upper_bound"`
+	OutputTokens           int    `json:"output_tokens_upper_bound"`
+	TokensEstimated        bool   `json:"tokens_estimated"`
+	InputBytes             int    `json:"input_bytes"`
+	OutputBytes            int    `json:"output_bytes"`
+	RequestID              string `json:"request_id,omitempty"`
+	CacheSessionID         string `json:"cache_session_id,omitempty"`
+	ActualInputTokens      int64  `json:"actual_input_tokens,omitempty"`
+	ActualOutputTokens     int64  `json:"actual_output_tokens,omitempty"`
+	CachedInputTokens      int64  `json:"cached_input_tokens,omitempty"`
+	CachedInputTokensKnown bool   `json:"cached_input_tokens_known,omitempty"`
+	CacheState             string `json:"cache_state,omitempty"`
+	Error                  string `json:"error,omitempty"`
 }
 
 // ArchiveDraftSet is an unapproved design snapshot, never a published Revision

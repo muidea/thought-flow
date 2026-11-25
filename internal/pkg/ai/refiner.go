@@ -155,6 +155,7 @@ type DocumentSourceContext struct {
 type DocumentGenerationRequest struct {
 	UnapprovedDraft bool   `json:"unapproved_draft,omitempty"`
 	Purpose         string `json:"purpose,omitempty"`
+	SharedPrefix    string `json:"shared_prefix,omitempty"`
 	Profile         documentprofile.DocumentProfile
 	Parameters      map[string]string
 	Context         DocumentSourceContext
@@ -754,6 +755,7 @@ func clampInt(value, minValue, maxValue int) int {
 // + retry loop is gone.
 type OpenAICompatibleProvider struct {
 	client            *openai.Client
+	baseURL           string
 	chatModel         string
 	embeddingProvider EmbeddingProvider
 	prompts           promptFiles
@@ -879,6 +881,7 @@ func NewOpenAICompatibleProvider(cfg appconfig.LLMConfig, embeddingCfg appconfig
 	}
 	return &OpenAICompatibleProvider{
 		client:            newOpenAIClient(cfg),
+		baseURL:           openAICompatibleBaseURL(cfg.BaseURL),
 		chatModel:         chatModel,
 		jsonFormat:        jsonFormatKey(cfg, chatModel),
 		requestTimeout:    generationTimeout(cfg.Timeout),
@@ -904,10 +907,14 @@ func (p *OpenAICompatibleProvider) responseCompletion(ctx context.Context, syste
 }
 
 func (p *OpenAICompatibleProvider) responseCompletionJSON(ctx context.Context, systemPrompt string, userPrompt string, temperature float64) (string, bool, error) {
+	return p.responseCompletionMessagesJSON(ctx, systemPrompt, []string{userPrompt}, temperature)
+}
+
+func (p *OpenAICompatibleProvider) responseCompletionMessagesJSON(ctx context.Context, systemPrompt string, userMessages []string, temperature float64) (string, bool, error) {
 	ctx, cancel := generationContext(ctx, p.requestTimeout)
 	defer cancel()
 	if required, _ := ctx.Value(requiredJSONKey{}).(bool); required {
-		content, err := p.responseCompletionWithFormat(ctx, systemPrompt, userPrompt, temperature, true)
+		content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, true)
 		return unwrapJSONResponse(content), false, err
 	}
 	state, release, err := jsonFormatCapabilities.lease(ctx, p.jsonFormat)
@@ -920,7 +927,7 @@ func (p *OpenAICompatibleProvider) responseCompletionJSON(ctx context.Context, s
 		return "", false, err
 	}
 	if !skipFormat {
-		content, err := p.responseCompletionWithFormat(ctx, systemPrompt, userPrompt, temperature, true)
+		content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, true)
 		complete(err)
 		var failure ProviderError
 		if err == nil || !errors.As(err, &failure) || !failure.onlyResponseFormatUnsupported() {
@@ -929,7 +936,7 @@ func (p *OpenAICompatibleProvider) responseCompletionJSON(ctx context.Context, s
 		scope, _ := ctx.Value(generationScopeKey{}).(string)
 		slog.Warn("JSON response format unsupported; remembering automatic fallback", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
 	}
-	content, err := p.responseCompletionWithFormat(ctx, systemPrompt, userPrompt, temperature, false)
+	content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, false)
 	if err != nil && ctxError(err) == nil {
 		var failure ProviderError
 		if errors.As(err, &failure) {
@@ -944,12 +951,21 @@ func (p *OpenAICompatibleProvider) responseCompletionJSON(ctx context.Context, s
 }
 
 func (p *OpenAICompatibleProvider) responseCompletionWithFormat(ctx context.Context, systemPrompt string, userPrompt string, temperature float64, jsonMode bool, opts ...option.RequestOption) (string, error) {
+	return p.responseCompletionMessagesWithFormat(ctx, systemPrompt, []string{userPrompt}, temperature, jsonMode, opts...)
+}
+
+func (p *OpenAICompatibleProvider) responseCompletionMessagesWithFormat(ctx context.Context, systemPrompt string, userMessages []string, temperature float64, jsonMode bool, opts ...option.RequestOption) (string, error) {
+	items := make(responses.ResponseInputParam, 0, 1+len(userMessages))
+	items = append(items, responses.ResponseInputItemParamOfMessage(systemPrompt, responses.EasyInputMessageRoleSystem))
+	for i, msg := range userMessages {
+		if len(userMessages) > 1 && strings.TrimSpace(msg) == "" && i < len(userMessages)-1 {
+			continue
+		}
+		items = append(items, responses.ResponseInputItemParamOfMessage(msg, responses.EasyInputMessageRoleUser))
+	}
 	params := responses.ResponseNewParams{
-		Model: p.chatModel,
-		Input: responses.ResponseNewParamsInputUnion{OfInputItemList: responses.ResponseInputParam{
-			responses.ResponseInputItemParamOfMessage(systemPrompt, responses.EasyInputMessageRoleSystem),
-			responses.ResponseInputItemParamOfMessage(userPrompt, responses.EasyInputMessageRoleUser),
-		}},
+		Model:       p.chatModel,
+		Input:       responses.ResponseNewParamsInputUnion{OfInputItemList: items},
 		Store:       openai.Bool(false),
 		Temperature: openai.Float(temperature),
 	}
@@ -1163,16 +1179,29 @@ func (p *OpenAICompatibleProvider) GenerateDocument(ctx context.Context, req Doc
 	} else {
 		system += " Capture archives a working knowledge document, not a finalized publication. Use supplied context and inferred parameters directly; do not ask for field-by-field confirmation. If source links are absent, leave references empty, label findings and conclusions as unverified, disclose limitations, and still generate all required sections. Never invent source IDs or links. For research preserve Q/F/C identifiers without claiming external evidence exists."
 	}
-	user := "Profile JSON:\n" + mustJSON(map[string]any{
+	profileJSON := mustJSON(map[string]any{
 		"id": req.Profile.Ref.ProfileID, "family": req.Profile.Ref.Family, "name": req.Profile.Name,
 		"description": req.Profile.Description, "allowed_section_keys": sectionKeys,
 		"required_section_keys": req.Profile.RequiredSectionKeys(), "additional_instructions": req.Profile.Generation.AdditionalInstructions,
 		"response_schema": documentDraftResponseSchema(req.Profile),
-	}) + "\n\nParameters JSON:\n" + mustJSON(req.Parameters) +
-		"\n\nSource context JSON:\n" + mustJSON(req.Context) +
-		"\n\nPrevious draft JSON:\n" + mustJSON(req.PreviousDraft) +
-		"\n\nValidation issues to repair JSON:\n" + mustJSON(req.RepairIssues)
-	content, usedFallback, err := p.responseCompletionJSON(ctx, system+"\n\n"+jsonObjectInstructions, user, 0.2)
+	})
+	var content string
+	var usedFallback bool
+	var err error
+	if strings.TrimSpace(req.SharedPrefix) != "" {
+		sharedMsg := "Shared frozen source JSON:\n" + req.SharedPrefix
+		taskMsg := "Profile JSON:\n" + profileJSON + "\n\nParameters JSON:\n" + mustJSON(req.Parameters) +
+			"\n\nMember task context JSON:\n" + mustJSON(req.Context) +
+			"\n\nPrevious draft JSON:\n" + mustJSON(req.PreviousDraft) +
+			"\n\nValidation issues to repair JSON:\n" + mustJSON(req.RepairIssues)
+		content, usedFallback, err = p.responseCompletionMessagesJSON(ctx, system+"\n\n"+jsonObjectInstructions, []string{sharedMsg, taskMsg}, 0.2)
+	} else {
+		user := "Profile JSON:\n" + profileJSON + "\n\nParameters JSON:\n" + mustJSON(req.Parameters) +
+			"\n\nSource context JSON:\n" + mustJSON(req.Context) +
+			"\n\nPrevious draft JSON:\n" + mustJSON(req.PreviousDraft) +
+			"\n\nValidation issues to repair JSON:\n" + mustJSON(req.RepairIssues)
+		content, usedFallback, err = p.responseCompletionJSON(ctx, system+"\n\n"+jsonObjectInstructions, user, 0.2)
+	}
 	if err != nil {
 		return models.DocumentDraft{}, err
 	}

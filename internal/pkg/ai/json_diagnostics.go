@@ -14,17 +14,19 @@ import (
 // Content contains only the model completion, never prompts or HTTP credentials.
 // Callers must persist it under their existing private storage boundary.
 type JSONResponseDiagnostic struct {
-	Version          int    `json:"version"`
-	RequestID        string `json:"request_id"`
-	StatusCode       int    `json:"status_code"`
-	ResponseShape    string `json:"response_shape"`
-	ResponseBytes    int    `json:"response_bytes"`
-	ResponseHash     string `json:"response_hash"`
-	FinishReason     string `json:"finish_reason,omitempty"`
-	ResponseStatus   string `json:"response_status,omitempty"`
-	PromptTokens     int64  `json:"prompt_tokens,omitempty"`
-	CompletionTokens int64  `json:"completion_tokens,omitempty"`
-	Content          string `json:"content"`
+	Version            int    `json:"version"`
+	RequestID          string `json:"request_id"`
+	StatusCode         int    `json:"status_code"`
+	ResponseShape      string `json:"response_shape"`
+	ResponseBytes      int    `json:"response_bytes"`
+	ResponseHash       string `json:"response_hash"`
+	FinishReason       string `json:"finish_reason,omitempty"`
+	ResponseStatus     string `json:"response_status,omitempty"`
+	PromptTokens       int64  `json:"prompt_tokens,omitempty"`
+	CompletionTokens   int64  `json:"completion_tokens,omitempty"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens,omitempty"`
+	CachedTokensKnown  bool   `json:"cached_tokens_known,omitempty"`
+	Content            string `json:"content"`
 }
 
 // Keep raw evidence out of Error(), ordinary logs and default JSON marshaling.

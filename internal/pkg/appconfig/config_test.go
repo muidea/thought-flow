@@ -161,12 +161,19 @@ duplicate_policy = "skip"
 concurrency = 4
 url_fetch_timeout_seconds = 12
 
+[expander]
+enabled = false
+skip_imported = false
+skip_managed_set_members = false
+pipeline_timeout_seconds = 90
+
 [search]
 duckdb_path = "custom.duckdb"
 default_mode = "semantic"
 
 [topic]
 auto_weave = false
+aggregate_auto_match = true
 min_semantic_score = 0.91
 
 [git_sync]
@@ -206,10 +213,13 @@ timeout_seconds = 19
 	if cfg.Refiner.Concurrency != 4 || cfg.Refiner.URLFetchTimeout != 12*time.Second {
 		t.Fatalf("refiner config = %#v", cfg.Refiner)
 	}
+	if cfg.Expander.Enabled || cfg.Expander.SkipImported || cfg.Expander.SkipManagedSetMembers || cfg.Expander.PipelineTimeout != 90*time.Second {
+		t.Fatalf("expander config = %#v", cfg.Expander)
+	}
 	if cfg.Search.DuckDBPath != "custom.duckdb" || cfg.Search.DefaultMode != "semantic" {
 		t.Fatalf("search config = %#v", cfg.Search)
 	}
-	if cfg.Topic.AutoWeave || cfg.Topic.MinSemanticScore != 0.91 {
+	if cfg.Topic.AutoWeave || !cfg.Topic.AggregateAutoMatch || cfg.Topic.MinSemanticScore != 0.91 {
 		t.Fatalf("topic config = %#v", cfg.Topic)
 	}
 	if cfg.GitSync.Enabled || cfg.GitSync.DebounceDuration != 9*time.Second {
@@ -257,13 +267,16 @@ func TestConfigTemplateLoadsAsFrameworkApplicationConfig(t *testing.T) {
 	if cfg.Refiner.Concurrency != 2 || cfg.Refiner.URLFetchTimeout != 30*time.Second {
 		t.Fatalf("refiner config = %#v", cfg.Refiner)
 	}
+	if !cfg.Expander.Enabled || !cfg.Expander.SkipImported || !cfg.Expander.SkipManagedSetMembers || cfg.Expander.PipelineTimeout != 0 {
+		t.Fatalf("expander config = %#v", cfg.Expander)
+	}
 	if !cfg.GitSync.Enabled || cfg.GitSync.DebounceDuration != 5*time.Second {
 		t.Fatalf("git config = %#v", cfg.GitSync)
 	}
 	if cfg.Search.DuckDBPath != "thoughtflow.duckdb" || cfg.Search.DefaultMode != "keyword" {
 		t.Fatalf("search config = %#v", cfg.Search)
 	}
-	if !cfg.Topic.AutoWeave || cfg.Topic.MinSemanticScore != 0.78 {
+	if !cfg.Topic.AutoWeave || cfg.Topic.AggregateAutoMatch || cfg.Topic.MinSemanticScore != 0.78 {
 		t.Fatalf("topic config = %#v", cfg.Topic)
 	}
 	if cfg.Events.SSEHeartbeat != 20*time.Second {

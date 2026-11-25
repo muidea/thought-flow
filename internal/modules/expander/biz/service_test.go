@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muidea/magicCommon/event"
+
 	"thoughtflow/internal/pkg/ai"
 	"thoughtflow/internal/pkg/jobstore"
 	"thoughtflow/internal/pkg/markdown"
 	"thoughtflow/internal/pkg/models"
+	"thoughtflow/internal/pkg/objectlocation"
 	"thoughtflow/internal/pkg/thoughtlock"
 	"thoughtflow/internal/pkg/webfetch"
 )
@@ -258,6 +261,140 @@ func TestExpandJobURLFollowupsSkippedForText(t *testing.T) {
 	}
 	if len(thought.URLFollowups) != 0 {
 		t.Fatalf("expected no URL followups for text type, got %#v", thought.URLFollowups)
+	}
+}
+
+func TestExpanderSkipsWhenDisabled(t *testing.T) {
+	svc, _, _, provider, _, root := newTestService(t)
+	svc.SetEnabled(false)
+	writeTestThought(t, root, "20260612-160000-disabled", models.ThoughtTypeText, "")
+
+	if _, err := svc.ExpandAsync("20260612-160000-disabled"); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("ExpandAsync() err = %v, want ErrDisabled", err)
+	}
+	svc.Notify(event.NewEvent(models.EventThoughtRefined, "refiner", "expander", nil, models.DomainEvent{
+		EventType:  models.EventThoughtRefined,
+		ResourceID: "20260612-160000-disabled",
+	}), nil)
+	jobs, err := svc.jobs.List()
+	if err != nil {
+		t.Fatalf("jobs.List() error = %v", err)
+	}
+	if len(jobs) != 0 || provider.calls != 0 {
+		t.Fatalf("expected no jobs and no provider calls when disabled, got jobs=%d calls=%d", len(jobs), provider.calls)
+	}
+}
+
+func TestExpanderSkipsImportedThoughtByDefault(t *testing.T) {
+	svc, _, _, provider, _, root := newTestService(t)
+	now := time.Date(2026, 6, 12, 9, 0, 0, 0, time.UTC)
+	thought := models.Thought{
+		ID:             "20260612-160001-import",
+		Type:           models.ThoughtTypeText,
+		Source:         models.ThoughtSourceImport,
+		UserTitle:      "Imported",
+		Path:           filepath.ToSlash(markdown.ThoughtRelativePath("20260612-160001-import")),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ContentHash:    models.ContentHash("seed"),
+		RefineStatus:   models.RefineStatusRefined,
+		CaptureStatus:  models.CaptureStatusCaptured,
+		MarkdownImport: &models.MarkdownImport{Filename: "doc.md", Size: 10, SHA256: "abc"},
+	}
+	if err := markdown.WriteThought(root, thought, models.ThoughtContent{Original: "# Imported"}); err != nil {
+		t.Fatalf("WriteThought() error = %v", err)
+	}
+	svc.Notify(event.NewEvent(models.EventThoughtRefined, "refiner", "expander", nil, models.DomainEvent{
+		EventType:  models.EventThoughtRefined,
+		ResourceID: thought.ID,
+	}), nil)
+	jobs, err := svc.jobs.List()
+	if err != nil {
+		t.Fatalf("jobs.List() error = %v", err)
+	}
+	if len(jobs) != 0 || provider.calls != 0 {
+		t.Fatalf("expected imported thought to skip auto-expand, got jobs=%d calls=%d", len(jobs), provider.calls)
+	}
+}
+
+func TestExpanderSkipsManagedSetMemberByDefault(t *testing.T) {
+	svc, _, _, provider, _, root := newTestService(t)
+	id := "20260612-160002-setmember"
+	writeTestThought(t, root, id, models.ThoughtTypeText, "")
+	if err := objectlocation.For(root).Initialize(); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	loc := models.ObjectLocation{
+		SchemaVersion:    1,
+		ObjectID:         id,
+		ObjectKind:       "thought",
+		Generation:       1,
+		OwnerTopicID:     "set-demo",
+		GlobalSearch:     "exclude",
+		Lifecycle:        "active",
+		ManagedSetID:     "set-demo",
+		ManagedMemberKey: "architecture",
+		Placement: models.ObjectPlacement{
+			ThoughtPath:  "topics/set-demo/thoughts/" + id + ".md",
+			DocumentRoot: "topics/set-demo/documents/" + id,
+			EvidenceRoot: "topics/set-demo/.private/evidence/" + id,
+		},
+	}
+	if err := objectlocation.WriteJSON(root, objectlocation.RecordPath(id), loc, false); err != nil {
+		t.Fatalf("WriteJSON(location) error = %v", err)
+	}
+	svc.Notify(event.NewEvent(models.EventThoughtRefined, "refiner", "expander", nil, models.DomainEvent{
+		EventType:  models.EventThoughtRefined,
+		ResourceID: id,
+	}), nil)
+	jobs, err := svc.jobs.List()
+	if err != nil {
+		t.Fatalf("jobs.List() error = %v", err)
+	}
+	if len(jobs) != 0 || provider.calls != 0 {
+		t.Fatalf("expected managed set member to skip auto-expand, got jobs=%d calls=%d", len(jobs), provider.calls)
+	}
+}
+
+func TestExpanderRunsImportedWhenSkipDisabled(t *testing.T) {
+	svc, _, _, provider, _, root := newTestService(t)
+	svc.SetSkipPolicy(false, true)
+	provider.plan = "## 背景\nimported plan"
+	now := time.Date(2026, 6, 12, 9, 0, 0, 0, time.UTC)
+	thought := models.Thought{
+		ID:             "20260612-160003-importrun",
+		Type:           models.ThoughtTypeText,
+		Source:         models.ThoughtSourceImport,
+		UserTitle:      "Imported",
+		Path:           filepath.ToSlash(markdown.ThoughtRelativePath("20260612-160003-importrun")),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ContentHash:    models.ContentHash("seed"),
+		RefineStatus:   models.RefineStatusRefined,
+		CaptureStatus:  models.CaptureStatusCaptured,
+		MarkdownImport: &models.MarkdownImport{Filename: "doc.md", Size: 10, SHA256: "abc"},
+	}
+	if err := markdown.WriteThought(root, thought, models.ThoughtContent{Original: "# Imported"}); err != nil {
+		t.Fatalf("WriteThought() error = %v", err)
+	}
+	svc.Notify(event.NewEvent(models.EventThoughtRefined, "refiner", "expander", nil, models.DomainEvent{
+		EventType:  models.EventThoughtRefined,
+		ResourceID: thought.ID,
+	}), nil)
+	jobs, err := svc.jobs.List()
+	if err != nil {
+		t.Fatalf("jobs.List() error = %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 expand job when skipImported=false, got %d", len(jobs))
+	}
+	waitForJob(t, filepath.Join(root, ".thoughtflow", "jobs"), jobs[0], 5*time.Second)
+	updated, _, err := markdown.ReadThought(root, thought.ID)
+	if err != nil {
+		t.Fatalf("ReadThought() error = %v", err)
+	}
+	if updated.ExpansionPlan != provider.plan {
+		t.Fatalf("ExpansionPlan = %q, want %q", updated.ExpansionPlan, provider.plan)
 	}
 }
 
