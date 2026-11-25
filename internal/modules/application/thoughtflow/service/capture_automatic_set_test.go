@@ -65,19 +65,28 @@ func automaticSetFixture(t *testing.T, planner documentsetflow.Planner) (*Servic
 	hub := event.NewHub(16)
 	t.Cleanup(func() { hub.Terminate(context.Background()) })
 	profile := ds.Builtins()[2]
+	var closing atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if closing.Load() || r.Context().Err() != nil {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Content string `json:"content"`
 			} `json:"input"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if closing.Load() || r.Context().Err() != nil {
+				return
+			}
 			t.Error(err)
 			return
 		}
 		material := req.Messages[len(req.Messages)-1].Content
 		if !strings.Contains(material, `"output_kind":"document_set"`) || !strings.Contains(material, profile.ID) || !strings.Contains(material, profile.Hash) {
-			t.Error("automatic profile catalog is incomplete")
+			if !closing.Load() {
+				t.Error("automatic profile catalog is incomplete")
+			}
 		}
 		intent := "none"
 		userContent := strings.SplitN(strings.SplitN(material, "Accumulated user content:\n", 2)[1], "\n\nReturn the capture response JSON now.", 2)[0]
@@ -91,13 +100,17 @@ func automaticSetFixture(t *testing.T, planner documentsetflow.Planner) (*Servic
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(llmfixture.Response(string(raw)))
 	}))
-	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		closing.Store(true)
+		server.Close()
+	})
 	provider := ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{APIKey: "test", BaseURL: server.URL, ChatModel: "fixture", Timeout: time.Minute}, appconfig.EmbeddingConfig{})
 	s.scratchpadSvc = capturebiz.NewScratchpadService(store, capturebiz.WithEventHub(hub), capturebiz.WithCaptureContextProvider(provider), capturebiz.WithCaptureJSONDiagnostics(s.workspace.RootPath), capturebiz.WithCapture(s.captureService), capturebiz.WithDocumentProfiles(s.documentProfiles, engineeringHTTPGenerator{}, 10, 0))
 	s.config.DocumentProfiles.Enabled = true
 	s.configureDocumentSets() // Installs the production unified catalog callback.
 	s.documentSets.Close()
 	s.documentSets = documentsetflow.New(s.workspace.RootPath, documentsetflow.Options{Enabled: true, Planner: planner, Generator: engineeringHTTPGenerator{}, Reviewer: engineeringHTTPReviewer{}, Snapshot: s.captureSetSnapshot, SnapshotUnderLease: func(id string) (ds.CaptureSnapshot, error) { return s.captureSetSnapshotUnderLease(id, true) }, ModelHash: "automatic-test"})
+	t.Cleanup(s.documentSets.Close)
 	s.scratchpadSvc.SetArchiveScheduler(s.startCaptureArchive)
 	return s, store
 }
