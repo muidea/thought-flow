@@ -47,14 +47,14 @@ make ci-check      # 远端提交完整验证，含 browser/e2e
 
 ## 文档
 
-- [产品需求](doc/thoughtflow-prd.md)
-- [功能设计](doc/thoughtflow-functional-design.md)
-- [业务模型定义](doc/thoughtflow-domain-models.md)
-- [实现状态](doc/thoughtflow-implementation-status.md)
+- [文档中心与索引](doc/README.md)
+- [产品需求文档（PRD）](doc/thoughtflow-prd.md)
+- [实现状态与迭代 Backlog](doc/thoughtflow-implementation-status.md)
 - [使用及配置说明](doc/thoughtflow-usage-config.md)
 - [配置文件模板](doc/application.example.toml)
-- [Web 交互与展示风格改造设计](doc/thoughtflow-web-ux-redesign.md)
-- [专题工作区使用说明与逐项验收记录](doc/ThoughtFlow-Topic-Workspace-Closure-Implementation-v1.md)
+- [全功能统一交互设计 v2](doc/interaction/ThoughtFlow-Workspace-Interaction-Design-v2.md)
+- [全功能统一交互实施记录 v2](doc/interaction/ThoughtFlow-Workspace-Interaction-Implementation-v2.md)
+- [专题工作区使用说明与逐项验收记录（归档）](doc/archive/ThoughtFlow-Topic-Workspace-Closure-Implementation-v1.md)
 
 ## CI
 
@@ -94,7 +94,7 @@ curl -L https://github.com/muidea/thought-flow/releases/download/v0.0.1/thoughtf
 ## 当前能力与数据边界
 
 - Web 提供关键词和标签检索；`GET /api/search` 还支持精确专题过滤。语义与混合搜索目前通过内部 Service 使用，主 HTTP 搜索入口未开放模式选择。
-- 笔记向量只使用标题、摘要与标签，不发送正文，也不做全文分块。全文仍用于关键词检索与大模型提炼。生成约束、长度上限、缓存与重建规则见 [元数据向量策略](doc/ThoughtFlow-Metadata-Embedding-2026-10-23.md)。
+- 笔记向量只使用标题、摘要与标签，不发送正文，也不做全文分块。全文仍用于关键词检索与大模型提炼。生成约束、长度上限、缓存与重建规则见 [元数据向量策略](doc/archive/ThoughtFlow-Metadata-Embedding-2026-10-23.md)。
 - 专题提案支持 API 预览、读取和接受；Web 尚无完整的提案审核流程。刷新保留已接受正文，来源更新需要重新审阅，不自动重写人工确认内容。
 - Git 功能是本地自动提交，支持持久化待提交集合和失败重试；没有 remote push/pull、合并或多设备同步。存在未解决冲突时保留待提交集合，等待用户解决冲突。
 - 无 API key 使用本地规则与本地向量。处理 URL 仍会联网请求原站/GitHub；Reader 默认启用，可在没有 key 时向其端点发送完整 URL。设置 `[reader] enabled=false` 只禁用 Reader fallback。设置页提供实际外发配置，敏感 URL 应先移除凭据和查询参数。
@@ -106,4 +106,4 @@ curl -L https://github.com/muidea/thought-flow/releases/download/v0.0.1/thoughtf
 - 备份需同时考虑内容目录和运行目录：Markdown、不可变文档 journal、模板、专题属于内容；草稿、任务、Git 待提交集合与证据等位于运行目录或私有侧文件。可重建搜索索引不等于整个运行目录都可删除。
 - 工作区自动维护 `.gitignore`，排除会话、候选和运行目录。忽略规则不会移除已跟踪文件；手工备份、Git 远程发布和公开开关仍需按实际数据范围决定。
 
-本次逐项修复与验证见 [全功能审计修复记录](doc/ThoughtFlow-Full-Function-Audit-Closure-2026-10-22.md)。旧资料迁移 A20 按当前开发阶段不考虑兼容性的要求豁免。
+本次逐项修复与验证见 [全功能审计修复记录](doc/archive/ThoughtFlow-Full-Function-Audit-Closure-2026-10-22.md)。旧资料迁移 A20 按当前开发阶段不考虑兼容性的要求豁免。更多历史阶段设计、审计及验收记录见 [文档中心](doc/README.md)。

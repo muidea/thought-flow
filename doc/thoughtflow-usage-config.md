@@ -1,16 +1,16 @@
 # ThoughtFlow 使用及配置说明
 
-本文说明 ThoughtFlow 的本地启动、工作区、配置优先级、常用 API、验证命令和 CI 行为。
+本文说明 ThoughtFlow 的本地启动、工作区与运行态目录、配置优先级、LLM/Embedding/Reader 策略、主要 API、验证命令和当前验证限制。
 
 ## 1. 环境要求
 
 本地开发和验证建议准备：
 
 1. Go `1.24.x`。
-2. Node.js `22.x`，用于嵌入式前端语法检查、组件测试和浏览器 smoke 测试。
-3. Git，用于自动提交 Markdown 变更。
-4. Google Chrome 或 Chromium，用于 `make browser-test`。
-5. C/C++ 工具链及 CGO，用于 DuckDB 构建与测试。
+2. Node.js `22.x`，用于嵌入式前端语法检查、组件测试、API/SSE E2E 和浏览器 smoke 测试。
+3. Git，用于本地自动提交白名单 Markdown/YAML 变更。
+4. Google Chrome 或 Chromium（以及可选 Playwright/Firefox），用于 `make browser-test`。
+5. C/C++ 工具链及 CGO，用于 DuckDB 静态链接构建与测试。
 
 所有构建均使用 DuckDB，没有 fallback store 或 `duckdb` build tag。使用 `make test` / `make check` 验证后端。
 
@@ -45,36 +45,41 @@ go run ./cmd/thoughtflow
 
 `--config-dir` 只定位配置；以下相对路径均相对于启动时工作目录，不相对于配置目录。
 
-默认工作区是：
+默认内容工作区（`workspace.content_dir`）是：
 
 ```text
 ./thoughtflow-workspace
 ```
 
-首次启动会创建：
+核心内容与受控侧文件结构：
 
 ```text
-thoughts/              原子笔记 Markdown
-topics/                专题 YAML、专题 Markdown、membership 和审批草稿
-attachments/           附件目录
-document-formats/      自定义 DocumentFormat 草稿和已发布版本
+thoughts/              原子笔记与无损导入 Markdown（sections-v3）
+topics/                专题目录（catalog、成员、快照、成果集 document-set/）
+documents/             单篇类型化文档不可变修订链、报告与定稿记录（HEAD）
+attachments/           工作区附件目录
+document-formats/      自定义 DocumentFormat 草稿（drafts/）和已发布版本（published/）
+.scratchpad/           采集会话草稿与上下文（不自动进入 Git）
+.content-registry/     位置登记、私有恢复/合成来源快照（不进入 Git）
 ```
 
-默认运行状态目录是：
+默认运行状态目录（`runtime.state_dir`）是：
 
 ```text
 ./thoughtflow-runtime
 ```
 
-首次启动会创建：
+运行态目录结构：
 
 ```text
 jobs/                  后台 Job 快照
 logs/                  运行日志目录
-*.duckdb               搜索索引数据库
+*.duckdb               搜索索引数据库（可重建）
+document-evidence/     类型化文档与来源摘录等私有证据（0600，灾备需与内容目录一并备份）
+compose-inputs/        成文异步任务的冻结私有输入
 ```
 
-持久事实源以 `thoughts/` 和 `topics/` 下的 Markdown/YAML 为主；`runtime.state_dir` 是本地运行态目录，不应作为长期事实源提交。
+持久知识事实源位于内容目录下的 Markdown/YAML 与不可变 `documents/` 修订链；`runtime.state_dir` 中 DuckDB 索引可重建，但私有证据、任务和日志在完整恢复/审计场景下需随内容目录一并备份。
 
 ## 4. 配置加载顺序
 
@@ -84,9 +89,9 @@ logs/                  运行日志目录
 2. magicCommon 应用配置：`<config-dir>/application.toml`。
 3. 启动参数 `--config-dir` 仅用于定位配置目录，不覆盖业务配置。
 
-ThoughtFlow 直接复用 `magicCommon/framework/configuration`，启动时将 framework `ConfigDir` 指向独立配置目录。默认配置目录来自操作系统用户配置目录，例如 Linux 下通常是 `~/.config/thoughtflow`；也可以通过 `--config-dir` 覆盖。业务配置只读取 `application.toml` 和内置默认值，不读取环境变量覆盖。
+ThoughtFlow 复用 `magicCommon/framework/configuration`，默认配置目录来自操作系统用户配置目录（Linux 下通常是 `~/.config/thoughtflow`），可通过 `--config-dir` 覆盖。业务配置只读取 `application.toml` 和内置默认值，不读取环境变量覆盖。
 
-运行状态目录由 `runtime.state_dir` 明确定义。启动时会校验：
+启动时会校验配置目录与运行状态目录的隔离性：
 
 1. `config-dir` 不能等于 `runtime.state_dir`。
 2. `config-dir` 不能放在 `runtime.state_dir` 下。
@@ -101,28 +106,13 @@ ThoughtFlow 直接复用 `magicCommon/framework/configuration`，启动时将 fr
 
 ## 5. 本地配置样例
 
-完整模板见：
-
-```text
-doc/application.example.toml
-```
-
-示例路径：
-
-```text
-~/.config/thoughtflow/application.toml
-```
-
-基础示例内容：
+完整带注释模板见 [doc/application.example.toml](application.example.toml)（示例部署路径：`~/.config/thoughtflow/application.toml`）：
 
 ```toml
 [server]
 host = "127.0.0.1"
 port = 8080
-# 无鉴权公开内容入口，默认关闭。启用前请确认反向代理与发布范围。
 public_thoughts_enabled = false
-# 对外可访问的 origin（scheme + host[:port]，无尾斜杠），用于拼装可分享内容 URL。
-# 启用公开内容后，留空时 Web UI 回退到浏览器当前 origin。
 # public_base_url = "https://thoughtflow.example.com"
 
 [workspace]
@@ -134,6 +124,15 @@ state_dir = "./thoughtflow-runtime"
 
 [capture]
 duplicate_policy = "warn"
+
+[documents]
+enabled = true
+semantic_review = true
+allow_manual = true
+review_timeout_seconds = 45
+concurrency = 2
+max_repair_attempts = 2
+families = "design,research,article"
 
 [document_profiles]
 enabled = true
@@ -150,6 +149,12 @@ max_repair_attempts = 2
 concurrency = 2
 url_fetch_timeout_seconds = 30
 
+[expander]
+enabled = true
+skip_imported = true
+skip_managed_set_members = true
+pipeline_timeout_seconds = 0
+
 [git_sync]
 enabled = true
 debounce_seconds = 5
@@ -160,6 +165,7 @@ default_mode = "keyword"
 
 [topic]
 auto_weave = true
+aggregate_auto_match = false
 min_semantic_score = 0.78
 
 [events]
@@ -171,36 +177,41 @@ api_key = ""
 chat_model = "gpt-4o-mini"
 timeout_seconds = 30
 
+[llm.prompts]
+capture_context_system_path = ""
+
 [embedding]
 base_url = "https://api.openai.com"
 api_key = ""
 model = "text-embedding-3-small"
 timeout_seconds = 30
 
+[reader]
+enabled = true
+base_url = "https://r.jina.ai/http://"
+api_key = ""
+timeout_seconds = 20
 ```
 
-说明：
+关键说明：
 
 1. `search.duckdb_path` 为相对路径时，会解析到 `runtime.state_dir` 下。
-2. 当前进程启动时显式设置服务名为 `thoughtflow`，因此模板不需要配置 `endpointName`。
-3. `llm.api_key` 为空时，摘要、专题缝合、Profile 匹配和结构化文档生成使用本地规则 provider。
-4. `embedding.api_key` 为空时，服务使用 deterministic local embedding，仍可完成本地采集、搜索和专题匹配。
-5. `workspace.auto_init_git` 当前是配置模型字段；实际提交能力由 `git_sync.enabled` 和本机 Git 仓库/身份状态决定。
-6. 配置目录和运行状态目录应保持物理分离。配置目录存放 `application.toml`，运行状态目录存放 jobs、logs、DuckDB 等运行态文件。
-7. `document_profiles.custom_dir` 为空时使用 `<workspace>/document-formats`；相对路径以 `application.toml` 所在配置目录为基准。启动时会自动创建 `drafts/` 和 `published/`，只有 `published/<profile-id>/vN.md` 参与匹配和生成。
-8. `document_profiles.auto_reload = true` 时，服务按 `reload_interval_seconds` 周期扫描发布目录。新增 Profile 或新版本无需重启，也无需调用 reload API，即可同时对 Capture 和 Compose 生效。reload API 保留为运维兜底；原地修改已发布版本仍会触发 hash 冲突并退出新匹配。
+2. 启动时显式设置服务名为 `thoughtflow`，模板无需配置 `endpointName`。
+3. `llm.api_key` 为空时，摘要、扩展、成文、Profile 匹配和结构化文档生成走本地规则兜底；`embedding.api_key` 为空时使用本地确定性向量。
+4. `document_profiles.custom_dir` 为空时使用 `<workspace>/document-formats`；只有 `published/<profile-id>/vN.md` 参与匹配和生成，且 `auto_reload = true` 时按周期热扫描，原地修改已发布版本会触发 hash 冲突并退出新匹配。
+5. `[documents]` 独立控制类型化文档与成果集的审查、人工回退、超时与修复预算；`[expander]` 支持通过 `enabled`、`skip_imported` 与 `skip_managed_set_members` 控制自动扩展触发范围，`pipeline_timeout_seconds = 0` 时使用默认 30s 超时。
 
 ## 6. CLI 参数
 
 仅支持配置目录定位参数：
 
 | 参数 | 说明 |
-| --- | --- |
+|---|---|
 | `--config-dir` | magicCommon 配置目录，读取其中的 `application.toml` |
 
 ## 7. Git Sync 配置
 
-启用 Git 自动提交：
+启用本地 Git 自动提交：
 
 ```toml
 [git_sync]
@@ -208,7 +219,7 @@ enabled = true
 debounce_seconds = 5
 ```
 
-提交前需要 workspace 是 Git 仓库，并配置用户身份：
+提交前需要工作区是 Git 仓库，并配置用户身份：
 
 ```bash
 git -C thoughtflow-workspace init
@@ -216,17 +227,13 @@ git -C thoughtflow-workspace config user.name "ThoughtFlow"
 git -C thoughtflow-workspace config user.email "thoughtflow@example.local"
 ```
 
-git-sync 会过滤运行态数据文件和 DuckDB 文件，只提交用户可读的工作区内容。若 Git 仓库或用户身份不可用，系统状态、Job 和 `git.commit_failed` 事件会暴露可理解错误。
+`git-sync` 仅通过明确白名单提交业务资产（Thoughts、Topics、不可变文档与目录事实），严格排除 `.scratchpad/`、`.content-registry/`、`private`、运行态与 DuckDB 文件，且不执行 `git push/pull`。若 Git 仓库或身份不可用，系统状态、Job 和 `git.commit_failed` 事件会暴露可读错误。
 
-## 8. LLM 与 Embedding Provider 配置
+## 8. LLM、Embedding 与 Reader 配置
 
-不配置 API Key 时：
+### 8.1 LLM (`/v1/responses`)
 
-1. `llm.api_key` 为空时，摘要、专题缝合和 Compose 整理使用本地规则 provider。
-2. `embedding.api_key` 为空时，生成 deterministic local embedding。
-3. 本地采集、加工、搜索、专题匹配和 Compose 整理仍可运行。
-
-配置 OpenAI-compatible chat provider：
+ThoughtFlow 文本生成统一使用 OpenAI-compatible **`/v1/responses`** 接口：
 
 ```toml
 [llm]
@@ -236,30 +243,14 @@ chat_model = "gpt-4o-mini"
 timeout_seconds = 30
 ```
 
-结构化流程默认发送 `response_format: {"type":"json_object"}`，需要所选模型与 Provider 支持；纯文本流程不发送此参数。上游返回 `conversion_unsupported` 时，保留 `feature` / `unsupported_features` 诊断，并停止原样重试。这属于能力或参数错误，不是账号失效或临时故障。
+协议与降级策略：
 
-JSON 兼容 fallback 内置自动启用，无需配置参数。只有 `conversion_unsupported` 明确且仅涉及 `response_format`（含其子功能）时，才移除该参数进入兼容通道；未指明功能、普通 400 或涉及其他功能均不降级。
+1. **归档/成果集严格模式**：归档规划、成员生成、联合审查与局部修复强制发送 `text.format: {"type":"json_object"}`，要求所选模型与网关支持，**不做纯文本降级**。
+2. **普通结构化调用兼容探测**：非严格归档类的 JSON 抽取若收到明确且仅涉及格式参数的 `conversion_unsupported`，会在进程内对该 `(base_url, api_key, chat_model)` 身份记录降级状态（能力缓存上限 256 项，重启后重新探测），后续省略该参数，但返回仍须通过 JSON 解析与业务校验。
+3. **关闭通用自动重试**：网络错误、HTTP 429/5xx、断线和读超时均不会自动原样重发；保留输入与诊断供显式重试。日志仅关联请求 ID、本地会话/任务、`failure_class` 等元信息，不记录凭据或提示词。
+4. **自定义会话 System Prompt**：可通过 `[llm.prompts].capture_context_system_path`（相对于 `<config-dir>`）覆盖内置提示词（`assets/prompts/capture_context_system.md`），但扩充文档类型应通过发布 `DocumentFormat` 实现。自定义 prompt 必须返回非空 `assistant_reply`。
 
-首次确认不支持后，同一服务地址、API 凭据和模型的所有 Provider 实例共享进程内降级状态，后续 JSON 调用直接省略 `response_format`。首次并发调用协调探测；已确认支持后正常并行调用。更换地址、凭据或模型使用独立状态；重启服务清空状态并重新探测。
-
-聊天生成关闭 SDK 通用重试。只有明确格式能力拒绝允许一次不带参数的兼容调用；一般网络错误、HTTP 429/5xx、发送后断线和读超时均不会自动原样重发。它们不能证明上游未开始生成；保留输入与错误，用户可稍后显式重试。网关 502 中出现上游 403 仍按网关故障分类，持续访问拒绝需要在上游处理，不自动刷新账号或切换模型。Embedding 的独立重试策略保持原样。
-
-能力等待、格式协商、兼容调用及业务允许的内容修复共享操作截止时间，取消不续期。缓存最多 256 项，只回收无在途操作的闲置项；Provider 每次操作获取共享状态，避免旧实例和新实例分裂探测。未被容量回收的同配置降级判断持续沿用，无周期 TTL；被回收的身份下次调用会重新协商。
-
-移除参数不等于获得 JSON 格式保证。返回须通过原有解析和业务校验；空回答、截断、字段类型或内容错误不作为成功输出。归档持久化生成开始标记，重启时不重新生成结果未知的任务，已持久化的保存命令仍可幂等恢复。日志关联本地会话/任务与响应 `X-Request-ID`、网关错误码及 `failure_class`，不记录凭据或提示词。`Retryable` 表示之后可考虑重试，与允许立即自动重发分开判断。
-
-Capture 多轮对话的 system prompt 可以按文件加载，用于覆盖 Profile 匹配与上下文抽取协议。未配置时使用内置 prompt（源码位置：`assets/prompts/capture_context_system.md`）；相对路径会按配置目录解析：
-
-```toml
-[llm.prompts]
-capture_context_system_path = "prompts/capture-context-research.md"
-```
-
-自定义 prompt 必须返回非空 `assistant_reply`，作为当前轮完整的对话回答；缺失或空白按协议解析错误处理，容错补发后的无效结果直接终止。`candidate_summary` 仅用于归档摘要，`candidate_body` 保存累计工作材料，不能用这两个字段替代本轮回答。研究、解释和追问应直接提供实质内容；本次上下文生成调用没有联网检索工具，不能据此声称已检索或核验标准原文。未配置对话模型时，本地规则仅整理输入并明确提示能力限制。
-
-该 prompt 不是扩充文档类型的正式入口。新增调研报告、设计文档或团队模板时，应在 `document-formats/drafts` 编写 YAML front matter + 受限 Markdown 模板，经 validate/publish 后写入 `document-formats/published/<profile-id>/vN.md`。发布版本不可覆盖，Capture 和 Compose 会通过同一 Registry、Renderer 和 Validator 使用它。
-
-配置 OpenAI-compatible embedding provider：
+### 8.2 Embedding (`/v1/embeddings`)
 
 ```toml
 [embedding]
@@ -269,9 +260,15 @@ model = "text-embedding-3-small"
 timeout_seconds = 30
 ```
 
+笔记向量仅使用标题、摘要与标签生成，不发送正文。
+
+### 8.3 Reader 网页回退 (`[reader]`)
+
+URL 抓取链路共享 `[reader]` 配置：本地 HTTP 抓取失败、非 2xx 或正文为空时才回退至 Reader。设置 `[reader].enabled = false` 可禁用所有外部 Reader 回退；启用时即使 `api_key` 为空也会向 `base_url` 发送目标 URL（设置页提供实际外发提示）。
+
 ## 9. 常用 API
 
-所有 JSON API 响应统一包含：
+所有 JSON API 响应统一包含结构化包络（导出/下载与 `/p/*` 公开正文路由除外）：
 
 ```json
 {
@@ -281,34 +278,120 @@ timeout_seconds = 30
 }
 ```
 
-常用入口：
-
+### 9.1 采集、笔记与无损导入
 ```text
-POST /api/thoughts
-GET  /api/thoughts/{id}
-POST /api/thoughts/{id}/retry-refine
-POST /api/thoughts/{id}/reopen-session
-
-# 对外内容 URL（始终注册，handler 根据 server.public_thoughts_enabled 动态允许或拒绝；供外部搜索 / 爬取 / RAG 直接 GET 全文；默认 text/markdown，无 API envelope）
-# ?format=html|json 或 Accept 协商；UI「分享链接」复制 {public_base_url}/p/thoughts/{id}
-GET  /p/thoughts/{id}
-
 POST /api/capture/sessions
 GET  /api/capture/sessions/active
 GET  /api/capture/sessions
+GET  /api/capture/sessions/{id}
+DELETE /api/capture/sessions/{id}
 POST /api/capture/sessions/{id}/messages
 POST /api/capture/sessions/{id}/context
+POST /api/capture/sessions/{id}/intent
+POST /api/capture/sessions/{id}/strategy
 POST /api/capture/sessions/{id}/profile
-GET  /api/capture/sessions/{id}/archive/preview
+PATCH /api/capture/sessions/{id}/parameters
+GET/POST /api/capture/sessions/{id}/archive/preview
+POST /api/capture/sessions/{id}/archive/draft
 POST /api/capture/sessions/{id}/archive
 
-GET  /api/search
-POST /api/system/reindex
+GET/POST /api/thoughts
+GET/PATCH/DELETE /api/thoughts/{id}
+POST /api/thoughts/import
+GET  /api/thoughts/{id}/markdown
+GET  /api/thoughts/{id}/import-source
+POST /api/thoughts/{id}/retry-refine
+POST /api/thoughts/{id}/reopen-session
+POST /api/thoughts/{id}/restore
+GET  /api/thoughts/{id}/placement
+PATCH /api/thoughts/{id}/search-policy
+GET  /p/thoughts/{id}                  # 无鉴权只读端点，受 server.public_thoughts_enabled 控制
+```
 
-GET  /api/topics
-POST /api/topics
-GET  /api/topics/{id}
-PUT  /api/topics/{id}
+### 9.2 统一内容库、成文与检索
+```text
+GET  /api/content-library
+POST /api/content-library/sources      # 冻结单篇或固定成果集成员作为来源快照
+GET  /api/content-library/sources/{id}
+GET  /api/content-library/sets/{id}
+GET  /api/content-library/sets/{id}/markdown
+
+GET/PUT/DELETE /api/compose/sources    # PUT/DELETE 须带 If-Match 版本前提
+GET/POST /api/compose/drafts
+GET/DELETE /api/compose/drafts/{draft_id}
+POST /api/compose/drafts/{draft_id}/save
+
+GET  /api/search                         # 支持 q、tags、topic_id、scope、mode=keyword|hybrid|semantic
+POST /api/system/reindex
+```
+
+### 9.3 类型化文档、成果集与工程交接
+```text
+GET/POST /api/document-profiles
+GET  /api/document-profiles/{id}?version=N
+POST /api/document-profiles/validate
+POST /api/document-profiles/publish
+POST /api/document-profiles/reload
+
+GET  /api/documents/{id}
+POST /api/documents/{id}/revisions
+POST /api/documents/{id}/validate
+GET  /api/documents/{id}/validation-reports/{report_id}
+POST /api/documents/{id}/repair
+POST /api/documents/{id}/finalize
+GET  /api/documents/{id}/revisions/{revision_id}/export
+GET  /p/documents/{id}/revisions/{revision_id}
+GET/POST /api/thoughts/{id}/document-conversions
+
+GET/POST /api/document-set-profiles
+POST /api/capture/sessions/{id}/document-set-plans
+POST /api/capture/sessions/{id}/document-set-markdown-previews
+POST /api/capture/sessions/{id}/document-set-runs
+GET  /api/document-set-runs
+GET  /api/document-set-runs/{id}
+POST /api/document-set-runs/{id}/cancel|retry|recover
+GET  /api/document-sets/{id}
+GET  /api/document-sets/{id}/revisions/{revision}
+GET  /api/document-sets/{id}/members/{key}/content
+GET  /api/document-sets/{id}/search
+POST /api/document-sets/{id}/reopen-session
+POST /api/document-sets/{id}/reviews
+POST /api/document-sets/{id}/finalizations
+POST /api/document-sets/{id}/exports
+POST /api/document-sets/{id}/handoff-previews
+POST /api/document-sets/{id}/handoff-exports
+POST /api/document-set-imports
+```
+
+### 9.4 专题工作区、作业与系统观测
+```text
+GET/POST /api/topics                     # GET 默认过滤受管成果集宿主，可用 ?include_managed_sets=1 查看全部
+GET/PUT/DELETE /api/topics/{id}
+GET/PUT /api/topics/{id}/catalog
+POST /api/topics/{id}/entries
+DELETE /api/topics/{id}/entries/{entry_id}
+GET  /api/topics/{id}/entries/{entry_id}/content
+POST /api/topics/{id}/entries/{entry_id}/drafts
+PATCH /api/topics/{id}/settings
+GET/PUT /api/topics/{id}/content-links
+GET  /api/topics/{id}/content-library
+POST /api/topics/{id}/resources
+GET  /api/resources/{id}/content
+POST /api/topics/{id}/snapshots
+POST /api/topics/{id}/migrations/preview
+POST /api/topics/{id}/migrations
+POST /api/topics/{id}/mode-conversions/preview
+POST /api/topics/{id}/mode-conversions
+POST /api/topics/{id}/exports
+GET  /api/topics/{id}/exports/{export_id}
+GET/POST /api/topic-imports
+GET  /api/topic-imports/{id}
+GET  /api/topics/{id}/activity
+GET  /api/workspace/operations
+GET  /api/operations/{id}
+POST /api/operations/{id}/retry
+
+# 聚合专题次级/冻结路由：
 POST /api/topics/{id}/refresh
 GET  /api/topics/{id}/candidates
 POST /api/topics/{id}/weave-preview
@@ -316,73 +399,43 @@ GET  /api/topics/{id}/weave-proposals
 GET  /api/topics/{id}/weave-proposals/{proposal_id}
 POST /api/topics/{id}/weave-accept
 
-GET  /api/compose/sources
-PUT  /api/compose/sources
-DELETE /api/compose/sources
-
-POST /api/compose/drafts
-GET  /api/compose/drafts
-GET  /api/compose/drafts/{draft_id}
-POST /api/compose/drafts/{draft_id}/save
-
-GET  /api/document-profiles
-GET  /api/document-profiles/{id}?version=N
-POST /api/document-profiles/validate
-POST /api/document-profiles/publish
-POST /api/document-profiles/reload
-
 GET  /api/jobs
 GET  /api/jobs/{id}
 GET  /api/events
 GET  /api/system/status
+GET  /api/system/privacy
 GET  /api/system/metrics
 GET  /metrics
 GET  /health/live
 GET  /health/ready
 ```
 
-### 合稿素材与保存重试
+### 9.5 并发控制与幂等约定
+- `GET /api/compose/sources` 与 `GET /api/documents/{id}` 分别返回 `version` 与 `head.generation`；更新需携带 `If-Match`（缺少返回 `428`，版本冲突返回 `409`，不满足业务/交付规则返回 `422`）。
+- 专题目录/设置/检查/定稿使用 `operation_id` 幂等重放，避免重试重复执行。
 
-`GET /api/compose/sources` 返回 `version`。替换素材的 `PUT` 和清空素材的 `DELETE` 必须携带该版本，例如 `If-Match: "3"`；缺少版本返回 428，版本过期返回 409，客户端应重新读取素材后再操作。旧版 `basket.yaml` 没有版本字段时从 0 开始，首次更新自动写入版本。生成完成只原子移除本次使用的素材；保存生成文稿为笔记不会再清空整个素材篮。同一标签页的素材刷新和保存共用串行队列，并以本地修改序号阻止在途 GET 覆盖后来新增、移除或清空的素材。
+## 10. 验证与 CI
 
-同一草稿的保存和删除按草稿 ID 串行执行。第一次保存会先在草稿 YAML 的 `save_command` 中持久化目标 Thought ID 和保存命令，再创建 Markdown；若笔记已创建但草稿状态写入失败，重启后重试会复用该 ID 和首次保存内容，不重复建笔记，也不覆盖笔记后续的编辑。已标为 `saved` 的草稿继续拒绝重复保存。旧草稿不需要手动迁移。锁在单个服务进程中协调同一工作区的请求；不要让多个 ThoughtFlow 进程同时写同一工作区。
-
-URL 的 refiner 和 expander 共用 Reader 配置。`enabled=false` 时禁止 Reader fallback；开启时使用配置的 `base_url`、`api_key` 与 `timeout`，API key 仅发送给 Reader。Git 自动提交包含本次请求路径的新增、修改和删除，并保留用户预先暂存的无关内容。
-
-## 11. 验证与 CI
-
-本地日常开发验证：
+日常开发轻量验证：
 
 ```bash
 make check
 ```
 
-远端提交完整验证（含浏览器 smoke 与 e2e）：
+完整验证矩阵（含浏览器 smoke 与 API/SSE E2E）：
 
 ```bash
 make ci-check
 ```
 
-本机 DuckDB tagged 测试如需指定 C++ 链接路径：
+本机 DuckDB 链接若需额外指定 `libstdc++` 搜索路径：
 
 ```bash
 make check CGO_LDFLAGS=-L/tmp
 ```
 
-GitHub Actions 位于：
+GitHub Actions 位于 `.github/workflows/ci.yml`，运行 `make ci-check`。
 
-```text
-.github/workflows/ci.yml
-```
+## 11. 当前验证限制
 
-CI 执行：
-
-```bash
-make ci-check
-```
-
-CI 会安装 Go `1.24.x`、Node `22.x` 和 `build-essential`，并检查 Chrome/Chromium 是否可用。日常本地调试不默认执行 browser/e2e，避免不必要的大范围端到端验证。
-
-## 12. 当前验证限制
-
-嵌入式 UI browser smoke 矩阵声明 Chrome、Firefox、Safari 三类目标。当前 Linux 环境实际执行 Chrome desktop/mobile；Firefox 未安装或 Safari/WebKit 不可用时，对应 subtest 会以明确原因 skip。
+嵌入式 UI browser smoke 矩阵声明 Chrome、Firefox、Safari 三类目标；在 Linux 测试机上，Safari/WebKit 因缺少系统多媒体依赖无法运行而跳过。此外，v2 统一交互最近一次在本机执行 `make ci-check` 时因 Chromium DevTools 启动失败尚未闭环浏览器全量交互回归（详见 [实现状态与迭代 Backlog](thoughtflow-implementation-status.md)）。

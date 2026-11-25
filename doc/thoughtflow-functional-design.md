@@ -1,5 +1,7 @@
 # ThoughtFlow 功能设计文档
 
+> **文档范围说明**：本文为 2026-06 阶段的功能级技术参考基线。当前最新产品定位、核心对象范围、实现现状与 P0/P1 迭代 Backlog，请以 [产品需求文档（PRD）](thoughtflow-prd.md) 和 [实现状态与迭代 Backlog](thoughtflow-implementation-status.md) 为准。
+
 > 本文基于 [ThoughtFlow PRD](./thoughtflow-prd.md) 输出功能级设计，用于指导 Go 单二进制应用实现与后续代码收口。当前代码以"采集会话持久化 + 异步加工 + 主题缝合 + Git 提交"为骨干；本设计文档在此基础上补充会话式采集的完整生命周期、归档预览、归档策略、Thought 重新整理、专题候选消费与外部请求隐私提示，作为 P0–P3 backlog（#97–#104）的实施蓝图。当前代码完成度请以 [实现状态](./thoughtflow-implementation-status.md) 为准。
 
 ## 1. 设计目标

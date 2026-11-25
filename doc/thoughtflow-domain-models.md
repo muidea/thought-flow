@@ -1,5 +1,7 @@
 # ThoughtFlow 业务模型与功能定义
 
+> **文档范围说明**：本文为 2026-06 阶段的基础领域模型参考基线。2026-10~11 新增的类型化文档、多文档成果集与专题工作区模型请结合 [产品需求文档（PRD）](thoughtflow-prd.md) 与 [实现状态与迭代 Backlog](thoughtflow-implementation-status.md) 阅读。
+
 > 本文用于代码开发前统一业务对象、归属运行单元、状态流转、功能命令和事件边界。它补充 [功能设计文档](./thoughtflow-functional-design.md)，作为后续接口、目录、service/biz 分层和测试用例的实现合同。
 
 ## 1. 模型分层原则
