@@ -4,9 +4,15 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"thoughtflow/internal/pkg/appconfig"
 )
 
 func TestParseStartupFlagsAcceptsConfigDir(t *testing.T) {
@@ -194,5 +200,119 @@ func waitForExitCode(t *testing.T, done <-chan int) int {
 	case <-time.After(time.Second):
 		t.Fatal("execute did not return")
 		return -1
+	}
+}
+
+func TestExecuteHealthcheckSubcommand(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	defer srv.Close()
+
+	if code := execute([]string{"healthcheck", "--url", srv.URL}, nil, nil); code != 0 {
+		t.Fatalf("healthy exit code = %d, want 0", code)
+	}
+
+	statusCode.Store(http.StatusServiceUnavailable)
+	if code := execute([]string{"healthcheck", "--url", srv.URL}, nil, nil); code != 1 {
+		t.Fatalf("unhealthy exit code = %d, want 1", code)
+	}
+}
+
+func TestRunHealthcheckValidationAndErrors(t *testing.T) {
+	if code := runHealthcheck([]string{"--help"}, nil); code != 0 {
+		t.Fatalf("help exit code = %d, want 0", code)
+	}
+	if code := runHealthcheck([]string{"--unknown"}, nil); code != 2 {
+		t.Fatalf("unknown flag exit code = %d, want 2", code)
+	}
+	if code := runHealthcheck([]string{"extra-arg"}, nil); code != 2 {
+		t.Fatalf("extra arg exit code = %d, want 2", code)
+	}
+	if code := runHealthcheck([]string{"--timeout", "0s"}, nil); code != 2 {
+		t.Fatalf("zero timeout exit code = %d, want 2", code)
+	}
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowSrv.Close()
+
+	if code := runHealthcheck([]string{"--url", slowSrv.URL, "--timeout", "10ms"}, slowSrv.Client()); code != 1 {
+		t.Fatalf("timeout exit code = %d, want 1", code)
+	}
+
+	unreachableSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	unreachableURL := unreachableSrv.URL
+	unreachableSrv.Close()
+
+	if code := runHealthcheck([]string{"--url", unreachableURL, "--timeout", "100ms"}, nil); code != 1 {
+		t.Fatalf("unreachable exit code = %d, want 1", code)
+	}
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	if code := runHealthcheck([]string{"--url", redirectSrv.URL}, nil); code != 1 {
+		t.Fatalf("redirect exit code = %d, want 1", code)
+	}
+}
+
+func TestResolveHealthcheckURL(t *testing.T) {
+	t.Cleanup(appconfig.ResetForTesting)
+
+	if got := resolveHealthcheckURL("  http://127.0.0.1:9999/health/ready  ", ""); got != "http://127.0.0.1:9999/health/ready" {
+		t.Fatalf("explicit url = %q", got)
+	}
+
+	cases := []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "wildcard ipv4 maps to loopback",
+			toml: "[server]\nhost = \"0.0.0.0\"\nport = 8080\n",
+			want: "http://127.0.0.1:8080/health/ready",
+		},
+		{
+			name: "wildcard ipv6 maps to loopback",
+			toml: "[server]\nhost = \"::\"\nport = 9090\n",
+			want: "http://127.0.0.1:9090/health/ready",
+		},
+		{
+			name: "empty host falls back to loopback",
+			toml: "[server]\nhost = \"\"\nport = 7070\n",
+			want: "http://127.0.0.1:7070/health/ready",
+		},
+		{
+			name: "custom host and port preserved",
+			toml: "[server]\nhost = \"127.0.0.2\"\nport = 8181\n",
+			want: "http://127.0.0.2:8181/health/ready",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			appconfig.ResetForTesting()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "application.toml"), []byte(tc.toml), 0o600); err != nil {
+				t.Fatalf("write application.toml: %v", err)
+			}
+			if got := resolveHealthcheckURL("", dir); got != tc.want {
+				t.Fatalf("resolveHealthcheckURL() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

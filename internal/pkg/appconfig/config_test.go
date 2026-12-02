@@ -345,6 +345,29 @@ timeout_seconds = 19
 	}
 }
 
+func TestDockerConfigTemplateLoadsAndSatisfiesDirectorySeparation(t *testing.T) {
+	ResetForTesting()
+	t.Cleanup(ResetForTesting)
+	configDir := t.TempDir()
+	raw, err := os.ReadFile(filepath.Clean("../../../deploy/docker/application.toml"))
+	if err != nil {
+		t.Fatalf("ReadFile(docker template) error = %v", err)
+	}
+	writeApplicationConfig(t, configDir, string(raw))
+
+	cfg := LoadWithConfigDir(configDir)
+
+	if cfg.Server.Host != "0.0.0.0" || cfg.Server.Port != "8080" {
+		t.Fatalf("server config = %#v", cfg.Server)
+	}
+	if cfg.Workspace.ContentDir != "/data/workspace" || cfg.Runtime.StateDir != "/data/runtime" || !cfg.Workspace.AutoInitGit {
+		t.Fatalf("workspace/runtime config = %#v %#v", cfg.Workspace, cfg.Runtime)
+	}
+	if err := ValidateDirectorySeparation("/config", cfg); err != nil {
+		t.Fatalf("ValidateDirectorySeparation(/config) error = %v", err)
+	}
+}
+
 func writeApplicationConfig(t *testing.T, configDir string, content string) {
 	t.Helper()
 	if err := os.MkdirAll(configDir, 0o755); err != nil {

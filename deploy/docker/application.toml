@@ -1,0 +1,127 @@
+# ThoughtFlow 容器默认配置模板。
+# 容器内默认生效路径：/config/application.toml
+# 宿主机可通过 docker-compose.yml 将自定义配置只读挂载到 /config/application.toml:ro。
+#
+# 配置优先级：
+# 1. ThoughtFlow 内置默认值。
+# 2. /config/application.toml 中的应用配置。
+#
+# 运行时不会读取环境变量作为业务配置覆盖；需要调整时请修改挂载的 application.toml。
+
+[server]
+# 容器内监听 0.0.0.0 以便宿主机端口映射访问；宿主机侧建议仅绑定 127.0.0.1 或反代。
+host = "0.0.0.0"
+port = 8080
+# 是否启用无鉴权的公开内容端点（`/p/thoughts/{id}` 与 `/p/documents/{id}/revisions/{revision_id}`）。
+# 默认关闭；只有确认部署边界允许公开内容时才设为 true。
+public_thoughts_enabled = false
+# 对外可访问的 origin（scheme + host[:port]，无尾斜杠），用于拼装
+# 可分享的 Thought 内容 URL：{public_base_url}/p/thoughts/{id}
+# 启用公开内容后，留空时 Web UI 回退到浏览器当前 origin。
+# public_base_url = "https://thoughtflow.example.com"
+
+[workspace]
+# 用户内容目录，保存笔记、专题、不可变文档修订和附件等可读知识资产。
+content_dir = "/data/workspace"
+auto_init_git = true
+
+[runtime]
+# 运行状态目录，保存任务、日志、DuckDB 索引和私有证据等运行态数据。
+# 请不要和配置目录使用同一个目录，也不要嵌套在配置目录内。
+state_dir = "/data/runtime"
+
+[capture]
+# 重复采集策略：
+# - "warn"：保留本次采集，并标记为重复提醒。
+# - "allow"：直接允许重复内容。
+duplicate_policy = "warn"
+
+[documents]
+# 类型化文档与成果集审查、修复、定稿链路控制。
+enabled = true
+semantic_review = true
+allow_manual = true
+review_timeout_seconds = 45
+concurrency = 2
+max_repair_attempts = 2
+families = "design,research,article"
+
+[document_profiles]
+# Capture 和 Compose 是否启用 DocumentProfile 严格生成链。
+enabled = true
+# 自定义 DocumentFormat 根目录；为空时使用 <workspace>/document-formats，相对路径基于配置目录。
+custom_dir = ""
+default_profile_id = "builtin.note"
+# 自动扫描 published/；drafts/ 中的文件不会参与匹配。
+auto_reload = true
+reload_interval_seconds = 2
+max_match_candidates = 10
+max_format_bytes = 131072
+max_sections = 32
+max_repair_attempts = 2
+
+[refiner]
+# 后台加工并发数与网页抓取超时时间。
+concurrency = 2
+url_fetch_timeout_seconds = 30
+
+[expander]
+# 是否启用精炼后的 4 路并行主动扩展（相关笔记、LLM 处理思路、专题近命中、URL 延伸）。
+enabled = true
+# 是否默认跳过无损导入的 Markdown 文档与成果集受管成员，避免产生多余后台 LLM 调用。
+skip_imported = true
+skip_managed_set_members = true
+# 扩展流水线总超时时间，单位秒。0 表示使用内置默认值（30s）；远程模型响应较慢时可适当调大。
+pipeline_timeout_seconds = 0
+
+[git_sync]
+# 是否对工作区内的白名单业务文件变更发起本地 Git 自动提交（无 remote push/pull）。
+# 仍需要工作区本身是 Git 仓库，并已配置 user.name / user.email（容器镜像已配置系统级默认 user.name/user.email，并支持通过 GIT_AUTHOR_* / GIT_COMMITTER_* 环境变量覆盖）。
+enabled = true
+# 变更后的提交防抖窗口，单位秒。
+debounce_seconds = 5
+
+[search]
+# 本地搜索索引库路径；相对路径会解析到 runtime.state_dir 下。
+duckdb_path = "thoughtflow.duckdb"
+default_mode = "keyword"
+
+[topic]
+# 专题自动匹配/缝合参数（旧版 aggregate 模式已默认冻结，不再对新精炼笔记后台自动聚合；显式 API 刷新仍保留兼容）。
+auto_weave = true
+aggregate_auto_match = false
+min_semantic_score = 0.78
+
+[events]
+# SSE 实时事件流心跳间隔，单位秒。
+sse_heartbeat_seconds = 20
+
+[llm]
+# 文本生成统一使用 `/v1/responses` 接口（OpenAI-compatible Responses API）。
+# api_key 为空时，整理、扩展、专题文档维护和成文会使用本地规则兜底。
+base_url = "https://api.openai.com"
+api_key = ""
+chat_model = "gpt-4o-mini"
+timeout_seconds = 30
+
+[llm.prompts]
+# 可选：采集会话上下文匹配和抽取协议的系统提示词文件。
+# 相对路径按 <config-dir>（即 /config）解析，便于把业务提示词和 application.toml 放在一起管理。
+capture_context_system_path = ""
+
+[embedding]
+# 独立向量接口（`/v1/embeddings`）。
+# api_key 为空时使用本地确定性向量，仍可完成本地采集、搜索和专题匹配。
+base_url = "https://api.openai.com"
+api_key = ""
+model = "text-embedding-3-small"
+timeout_seconds = 30
+
+[reader]
+# 第三方网页正文抓取回退服务（当本地 HTTP 抓取失败、非 2xx 或正文为空时使用）。
+# enabled = false 可彻底禁用 Reader 外部回退请求；未配置 api_key 且 enabled = true 时
+# 仍会向配置的 base_url 发起外部请求，请在设置页核对隐私提示。
+enabled = true
+base_url = "https://r.jina.ai/http://"
+api_key = ""
+timeout_seconds = 20

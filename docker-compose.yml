@@ -1,0 +1,35 @@
+services:
+  thoughtflow:
+    image: ghcr.io/muidea/thought-flow:latest
+    build: .
+    container_name: thoughtflow
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      # 默认仅绑定本机回环地址，避免未鉴权实例直接暴露到局域网或公网。
+      # 远程访问建议保留 127.0.0.1 并前置带认证的反向代理（Caddy / Nginx / Traefik）。
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # 需要填写 API Key 或调整参数时，建议执行：
+      #   cp deploy/docker/application.toml config/application.toml
+      # 并将下方挂载源改为 ./config/application.toml:/config/application.toml:ro
+      # （config/ 目录已在 .gitignore 中忽略，不会意外提交密钥）。
+      # 若对 config/application.toml 收紧权限（如 chmod 600），请确保容器运行 UID 可读
+      # （例如 chown 10001:10001 config/application.toml，或配置 user: "${UID}:${GID}"）。
+      - ./deploy/docker/application.toml:/config/application.toml:ro
+      # 默认使用 Docker 命名卷持久化；如需直接在宿主机编辑 Markdown，可改用 bind mount：
+      #   - ./thoughtflow-workspace:/data/workspace
+      # 并设置 user: "${UID:-10001}:${GID:-10001}" 以对齐宿主机目录权限。
+      - thoughtflow-workspace:/data/workspace
+      - thoughtflow-runtime:/data/runtime
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 可选：覆盖容器内 git_sync 本地自动提交的作者信息
+      # GIT_AUTHOR_NAME: ThoughtFlow
+      # GIT_AUTHOR_EMAIL: thoughtflow@localhost
+      # GIT_COMMITTER_NAME: ThoughtFlow
+      # GIT_COMMITTER_EMAIL: thoughtflow@localhost
+
+volumes:
+  thoughtflow-workspace:
+  thoughtflow-runtime:

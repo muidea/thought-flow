@@ -49,6 +49,10 @@ func main() {
 }
 
 func execute(args []string, newSignalContext func(context.Context) (context.Context, context.CancelFunc), lifecycle lifecycleController) int {
+	if len(args) > 0 && args[0] == "healthcheck" {
+		return runHealthcheck(args[1:], nil)
+	}
+
 	startupOpts, err := parseStartupFlags(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {

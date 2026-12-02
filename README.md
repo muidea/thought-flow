@@ -51,6 +51,7 @@ make ci-check      # 远端提交完整验证，含 browser/e2e
 - [产品需求文档（PRD）](doc/thoughtflow-prd.md)
 - [实现状态与迭代 Backlog](doc/thoughtflow-implementation-status.md)
 - [使用及配置说明](doc/thoughtflow-usage-config.md)
+- [Docker 容器化部署指南](doc/docker-deployment.md)
 - [配置文件模板](doc/application.example.toml)
 - [全功能统一交互设计 v2](doc/interaction/ThoughtFlow-Workspace-Interaction-Design-v2.md)
 - [全功能统一交互实施记录 v2](doc/interaction/ThoughtFlow-Workspace-Interaction-Implementation-v2.md)
@@ -89,6 +90,16 @@ curl -L https://github.com/muidea/thought-flow/releases/download/v0.0.1/thoughtf
 ```
 
 `-config-dir` 只定位配置文件。默认内容目录 `./thoughtflow-workspace` 和运行目录 `./thoughtflow-runtime` 均相对于启动时的工作目录；不会自动放到配置目录下。可在 `application.toml` 中设置 `workspace.content_dir` 与 `runtime.state_dir` 的绝对路径。
+
+### Docker / Docker Compose 部署
+
+发布 `v*` tag 时会自动构建并推送多架构镜像 `ghcr.io/muidea/thought-flow`（`linux/amd64`、`linux/arm64`）：
+
+```bash
+docker compose up -d
+```
+
+容器内默认使用 `/config/application.toml`（可从 `deploy/docker/application.toml` 复制并只读挂载），数据持久化在 `/data/workspace` 与 `/data/runtime`，健康检查通过内置 `thoughtflow healthcheck --config-dir /config` 完成。详细说明见 [Docker 容器化部署指南](doc/docker-deployment.md)。
 
 
 ## 当前能力与数据边界

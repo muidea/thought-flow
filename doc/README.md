@@ -11,6 +11,7 @@
 | [产品需求文档（PRD）](thoughtflow-prd.md) | 当前产品定位（双层一体）、核心对象模型、端到端用户旅程、8 大业务域功能需求、非功能与安全隐私边界、Explicit Non-Goals | 产品 / 研发 / 评审 |
 | [实现状态与迭代 Backlog](thoughtflow-implementation-status.md) | 运行单元与核心包总览、8 大业务域实现现状与差距矩阵、真实测试/验收基线、P0/P1 迭代 Backlog 与不做边界 | 研发 / 测试 / 项目排期 |
 | [使用及配置说明](thoughtflow-usage-config.md) | 本机环境要求、启动参数、工作区与运行态目录布局、配置优先级、LLM/Embedding/Reader 策略、主要 API 清单与 CI 验证命令 | 使用者 / 部署 / 开发 |
+| [Docker 容器化部署指南](docker-deployment.md) | Docker 与 Docker Compose 部署、配置挂载、数据卷权限与备份、单实例锁、`git_sync` 与反代 SSE 配置 | 部署 / 运维 |
 | [配置文件模板](application.example.toml) | `application.toml` 权威默认配置模板（由 `internal/pkg/appconfig` 单测直接校验） | 部署 / 运维 |
 | [全功能统一交互设计 v2](interaction/ThoughtFlow-Workspace-Interaction-Design-v2.md) | 现行 Web UI 统一信息架构（总览 / 对话 / 笔记 / 专题 + 全局搜索 + 设置与帮助）、页面主任务与交互约束 | 前端 / 产品 |
 | [全功能统一交互实施记录 v2](interaction/ThoughtFlow-Workspace-Interaction-Implementation-v2.md) | v2 统一交互的产品代码落点、新增内容库与冻结来源 API 变更、已知浏览器验收限制 | 前端 / 测试 |
