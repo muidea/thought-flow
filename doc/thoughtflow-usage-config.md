@@ -247,8 +247,9 @@ timeout_seconds = 30
 
 1. **归档/成果集严格模式**：归档规划、成员生成、联合审查与局部修复强制发送 `text.format: {"type":"json_object"}`，要求所选模型与网关支持，**不做纯文本降级**。
 2. **普通结构化调用兼容探测**：非严格归档类的 JSON 抽取若收到明确且仅涉及格式参数的 `conversion_unsupported`，会在进程内对该 `(base_url, api_key, chat_model)` 身份记录降级状态（能力缓存上限 256 项，重启后重新探测），后续省略该参数，但返回仍须通过 JSON 解析与业务校验。
-3. **关闭通用自动重试**：网络错误、HTTP 429/5xx、断线和读超时均不会自动原样重发；保留输入与诊断供显式重试。日志仅关联请求 ID、本地会话/任务、`failure_class` 等元信息，不记录凭据或提示词。
-4. **自定义会话 System Prompt**：可通过 `[llm.prompts].capture_context_system_path`（相对于 `<config-dir>`）覆盖内置提示词（`assets/prompts/capture_context_system.md`），但扩充文档类型应通过发布 `DocumentFormat` 实现。自定义 prompt 必须返回非空 `assistant_reply`。
+3. **关闭通用自动重试**：网络错误、HTTP 429/5xx、断线和读超时均不会自动原样重发；保留输入与诊断供显式重试。日志仅关联请求 ID、本地会话/任务、`failure_class`、`elapsed_ms` 等元信息，不记录凭据或提示词。
+4. **单次超时与归档多步预算解耦**：`[llm].timeout_seconds` 控制单次 LLM 请求超时（远程长文或推理模型建议调至 `120`~`180` 秒）；单文档类型化归档的前置分类与最多 `max_repair_attempts` 轮确定性校验修复各自独立享有完整单次请求预算，总墙钟预算按 `(max_repair_attempts + 2) * timeout_seconds` 分配，不再共享单次倒计时。
+5. **自定义会话 System Prompt**：可通过 `[llm.prompts].capture_context_system_path`（相对于 `<config-dir>`）覆盖内置提示词（`assets/prompts/capture_context_system.md`），但扩充文档类型应通过发布 `DocumentFormat` 实现。自定义 prompt 必须返回非空 `assistant_reply`。
 
 ### 8.2 Embedding (`/v1/embeddings`)
 

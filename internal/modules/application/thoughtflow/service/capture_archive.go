@@ -85,6 +85,26 @@ func (s *Service) handleCaptureDraft(ctx context.Context, w http.ResponseWriter,
 	writeJSON(w, r, 200, map[string]any{"draft_thought_id": result.Thought.ID, "scratchpad": sp})
 }
 
+func (s *Service) captureArchiveTimeout() time.Duration {
+	perCall := s.config.LLM.Timeout
+	if perCall <= 0 {
+		perCall = 2 * time.Minute
+	}
+	repairs := s.config.DocumentProfiles.MaxRepairAttempts
+	if s.scratchpadSvc != nil {
+		if svcRepairs := s.scratchpadSvc.MaxRepairAttempts(); svcRepairs > repairs {
+			repairs = svcRepairs
+		}
+	}
+	if repairs < 0 {
+		repairs = 0
+	}
+	// Budget at most one pre-classification call plus (1 initial + repairs)
+	// sequential generation calls. Each individual LLM call remains constrained
+	// to one request timeout.
+	return perCall * time.Duration(repairs+2)
+}
+
 func (s *Service) startCaptureArchive(sp scratchpad.Scratchpad) error {
 	if sp.Operation == nil {
 		return capturebiz.ErrArchivePreviewRequired
@@ -117,11 +137,7 @@ func (s *Service) startCaptureArchive(sp scratchpad.Scratchpad) error {
 		if base == nil {
 			base = context.Background()
 		}
-		timeout := s.config.LLM.Timeout
-		if timeout <= 0 {
-			timeout = 2 * time.Minute
-		}
-		ctx, cancel := context.WithTimeout(base, timeout)
+		ctx, cancel := context.WithTimeout(base, s.captureArchiveTimeout())
 		ctx = ai.WithGenerationScope(ctx, sp.Operation.ID)
 		defer cancel()
 		var err error

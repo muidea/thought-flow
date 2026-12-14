@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"thoughtflow/internal/pkg/documentprofile"
 	"thoughtflow/internal/pkg/models"
 	"thoughtflow/internal/pkg/scratchpad"
+	"thoughtflow/internal/testutil/llmfixture"
 )
 
 type auditBlockingGenerator struct{ started, release chan struct{} }
@@ -241,5 +244,110 @@ func TestArchiveStartupDoesNotRegenerateUnknownCompletion(t *testing.T) {
 		if err != nil || next.Operation.GenerationStarted || next.Operation.ID == "op-unknown" {
 			t.Fatalf("explicit retry unavailable: %+v %v", next, err)
 		}
+	}
+}
+
+func TestStartCaptureArchiveMultiStepBudgetCoversSlowFirstAttemptAndRepair(t *testing.T) {
+	root := t.TempDir()
+	store := scratchpad.New(filepath.Join(root, "sessions"))
+	registry, err := documentprofile.NewRegistry("", models.DocumentProfileBuiltinNote, documentprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDraft := models.DocumentDraft{
+		Title:   "写给 LLM 的 PRD",
+		Summary: "面向 LLM 的可执行 PRD 方法。",
+		Sections: map[string]models.DocumentSection{
+			"lead":       {Content: strings.Repeat("介绍可执行规格说明书的背景与价值。", 6)},
+			"body":       {Content: strings.Repeat("详述环境、输入、步骤、预期、验证与失败处理。", 6)},
+			"example":    {Content: strings.Repeat("展示任务依赖与追踪矩阵示例。", 6)},
+			"conclusion": {Content: strings.Repeat("给出三步落地建议。", 6)},
+		},
+	}
+	repairedDraft := firstDraft
+	repairedDraft.Sections = map[string]models.DocumentSection{
+		"lead":       firstDraft.Sections["lead"],
+		"body":       firstDraft.Sections["body"],
+		"example":    {Content: firstDraft.Sections["example"].Content + "\n\n注：示例未运行验证。"},
+		"conclusion": firstDraft.Sections["conclusion"],
+	}
+	firstRaw, _ := json.Marshal(firstDraft)
+	repairedRaw, _ := json.Marshal(repairedDraft)
+
+	const perCallTimeout = 300 * time.Millisecond
+	const attemptDelay = 190 * time.Millisecond
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		select {
+		case <-time.After(attemptDelay):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(llmfixture.Response(string(firstRaw)))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(llmfixture.Response(string(repairedRaw)))
+	}))
+	defer server.Close()
+
+	capture := capturebiz.NewService(&models.Workspace{ID: "test", RootPath: root}, nil, nil)
+	provider := ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
+		BaseURL:   server.URL,
+		ChatModel: "slow-repair-model",
+		Timeout:   perCallTimeout,
+	}, appconfig.EmbeddingConfig{})
+	svc := capturebiz.NewScratchpadService(store,
+		capturebiz.WithCapture(capture),
+		capturebiz.WithDocumentProfiles(registry, provider, 10, 2),
+	)
+	if _, err := store.Save(scratchpad.Scratchpad{
+		SessionID:       "slow-repair",
+		Content:         "输出一份如何编写 PRD 的博文",
+		ArchiveStrategy: scratchpad.ArchiveStrategyNew,
+		SessionContext: scratchpad.SessionContext{
+			CandidateTitle:          "写给 LLM 的 PRD",
+			CandidateBody:           "讨论如何编写面向 LLM 的 PRD，包含环境、输入、步骤、预期、验证和失败处理。",
+			CandidateProfileID:      "builtin.blog-post",
+			CandidateProfileVersion: 2,
+			DocumentParameters: map[string]string{
+				"audience":     "工程师",
+				"core_message": "PRD 是可执行规格说明书",
+				"purpose":      "技术分享",
+				"subtype":      "tutorial",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := &Service{
+		scratchpad:     store,
+		scratchpadSvc:  svc,
+		captureService: capture,
+		config: appconfig.Config{
+			LLM:              appconfig.LLMConfig{Timeout: perCallTimeout},
+			DocumentProfiles: appconfig.DocumentProfilesConfig{MaxRepairAttempts: 2},
+		},
+	}
+	if got := handler.captureArchiveTimeout(); got != 4*perCallTimeout {
+		t.Fatalf("captureArchiveTimeout() = %v, want %v", got, 4*perCallTimeout)
+	}
+	sp, err := svc.BeginPreview("slow-repair", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.startCaptureArchive(sp); err != nil {
+		t.Fatal(err)
+	}
+	final, err := store.Get("slow-repair")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 || final.Operation == nil || final.Operation.State != "saved" || final.CommittedThoughtID == "" {
+		t.Fatalf("multi-step archive did not finish across repair: calls=%d op=%+v thought=%q", calls.Load(), final.Operation, final.CommittedThoughtID)
 	}
 }

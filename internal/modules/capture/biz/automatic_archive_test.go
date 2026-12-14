@@ -1,10 +1,12 @@
 package biz
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -437,5 +439,120 @@ func TestAppendMessageReturnsArchiveStrategyBeforeEnrichment(t *testing.T) {
 				t.Fatal(got.ArchiveStrategy, got.SessionContext.ArchiveStrategy, err)
 			}
 		})
+	}
+}
+
+func TestPrepareArchiveGivesEachRepairAttemptFullRequestTimeout(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	firstDraft := models.DocumentDraft{
+		Title:   "写给 LLM 的 PRD",
+		Summary: "给 LLM 用的 PRD 是可执行规格说明书。",
+		Sections: map[string]models.DocumentSection{
+			"lead":       {Content: strings.Repeat("面向产品经理与工程师说明可执行 PRD 的定位与边界。", 6)},
+			"body":       {Content: strings.Repeat("说明环境、输入、步骤、预期、验证与失败处理的关键规范。", 6)},
+			"example":    {Content: strings.Repeat("提供一个示例清单用于核对任务依赖与验收条件。", 6)},
+			"conclusion": {Content: strings.Repeat("总结落地顺序与后续演进建议。", 6)},
+		},
+	}
+	repairedDraft := firstDraft
+	repairedDraft.Sections = map[string]models.DocumentSection{
+		"lead":       firstDraft.Sections["lead"],
+		"body":       firstDraft.Sections["body"],
+		"example":    {Content: firstDraft.Sections["example"].Content + "\n\n以上示例均为示意，未运行验证。"},
+		"conclusion": firstDraft.Sections["conclusion"],
+	}
+	firstRaw, _ := json.Marshal(firstDraft)
+	repairedRaw, _ := json.Marshal(repairedDraft)
+
+	const singleTimeout = 300 * time.Millisecond
+	const attemptDelay = 190 * time.Millisecond
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		select {
+		case <-time.After(attemptDelay):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(llmfixture.Response(string(firstRaw)))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(llmfixture.Response(string(repairedRaw)))
+	}))
+	defer server.Close()
+
+	svc, _, _ := archiveFixture(t, "builtin.note", 1)
+	svc.maxRepairAttempts = 2
+	svc.documentGenerator = ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
+		BaseURL:   server.URL,
+		ChatModel: "slow-repair-model",
+		Timeout:   singleTimeout,
+	}, appconfig.EmbeddingConfig{})
+
+	sp := scratchpad.Scratchpad{
+		SessionID:       "repair-budget",
+		ArchiveStrategy: scratchpad.ArchiveStrategyNew,
+		SessionContext: scratchpad.SessionContext{
+			CandidateTitle:          "写给 LLM 的 PRD",
+			CandidateBody:           "面向产品经理与工程师的 PRD 编写方法，覆盖环境、输入、步骤、预期、验证、失败。",
+			CandidateProfileID:      "builtin.blog-post",
+			CandidateProfileVersion: 2,
+			DocumentParameters: map[string]string{
+				"audience":     "产品经理与工程师",
+				"core_message": "PRD 是可执行规格说明书",
+				"purpose":      "技术分享",
+				"subtype":      "tutorial",
+			},
+		},
+	}
+
+	preview, err := svc.PrepareArchive(context.Background(), sp, nil)
+	if err != nil {
+		t.Fatalf("PrepareArchive failed across bounded repair: %v", err)
+	}
+	if calls.Load() != 2 || preview.Validation.Status != models.ArchiveValidationValid || preview.Validation.RepairCount != 1 {
+		t.Fatalf("unexpected repair outcome: calls=%d validation=%+v", calls.Load(), preview.Validation)
+	}
+	logOutput := logs.String()
+	for _, want := range []string{"archive document validation failed; starting bounded repair", "tutorial_execution_disclosure", `"attempt":1`} {
+		if !strings.Contains(logOutput, want) {
+			t.Fatalf("missing %q in repair log: %s", want, logOutput)
+		}
+	}
+
+	// Single hung attempt must still fail at one request timeout without retrying.
+	var hungCalls atomic.Int32
+	unblock := make(chan struct{})
+	hungServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hungCalls.Add(1)
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(unblock)
+		hungServer.Close()
+	}()
+	svc.documentGenerator = ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
+		BaseURL:   hungServer.URL,
+		ChatModel: "hung-model",
+		Timeout:   120 * time.Millisecond,
+	}, appconfig.EmbeddingConfig{})
+	started := time.Now()
+	_, err = svc.PrepareArchive(context.Background(), sp, nil)
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) || hungCalls.Load() != 1 {
+		t.Fatalf("expected single-attempt deadline exceeded without retry, got calls=%d err=%v", hungCalls.Load(), err)
+	}
+	if elapsed >= 300*time.Millisecond {
+		t.Fatalf("single hung attempt exceeded single-request budget: elapsed=%v", elapsed)
 	}
 }

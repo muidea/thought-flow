@@ -101,6 +101,8 @@ sse_heartbeat_seconds = 20
 [llm]
 # 文本生成统一使用 `/v1/responses` 接口（OpenAI-compatible Responses API）。
 # api_key 为空时，整理、扩展、专题文档维护和成文会使用本地规则兜底。
+# timeout_seconds 控制单次 LLM 请求超时（远程长输出或推理模型建议设为 120~180）；
+# 归档流水线内的前置分类与有限次校验修复会自动按步骤分配总预算，不再共用单次超时窗口。
 base_url = "https://api.openai.com"
 api_key = ""
 chat_model = "gpt-4o-mini"

@@ -1334,8 +1334,19 @@ func equalStringSets(left, right []string) bool {
 	return true
 }
 
+func (s *ScratchpadService) MaxRepairAttempts() int {
+	if s == nil || s.maxRepairAttempts < 0 {
+		return 0
+	}
+	return s.maxRepairAttempts
+}
+
 func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Scratchpad, currentThought *models.ThoughtSnapshot) (scratchpad.ArchivePreview, error) {
-	ctx, cancel := ai.WithGenerationBudget(ai.WithRequiredJSON(ctx), s.documentGenerator)
+	attempts := s.maxRepairAttempts + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	ctx, cancel := ai.WithMultiStepGenerationBudget(ai.WithRequiredJSON(ctx), s.documentGenerator, attempts)
 	defer cancel()
 	// A persisted preview is output, not source material. Feeding it back into a
 	// fresh generation recursively nests the previous rendered document and can
@@ -1420,7 +1431,9 @@ func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Sc
 	}
 	genCtx := ai.WithCacheSession(ctx, captureCacheSessionNamespace(sp, sp.SessionID))
 	for attempt := 0; attempt <= s.maxRepairAttempts; attempt++ {
-		draft, err = generator.GenerateDocument(genCtx, request)
+		attemptCtx, attemptCancel := ai.WithGenerationBudget(genCtx, s.documentGenerator)
+		draft, err = generator.GenerateDocument(attemptCtx, request)
+		attemptCancel()
 		if err != nil {
 			if !recoverableArchiveDocumentGenerationError(err) {
 				return scratchpad.ArchivePreview{}, fmt.Errorf("capture: generate archive document: %w", err)
@@ -1476,6 +1489,21 @@ func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Sc
 		if rendered.Validation.Status == models.ArchiveValidationValid {
 			break
 		}
+		if attempt < s.maxRepairAttempts {
+			var remainingMS int64 = -1
+			if deadline, ok := genCtx.Deadline(); ok {
+				remainingMS = time.Until(deadline).Milliseconds()
+			}
+			slog.Warn("archive document validation failed; starting bounded repair",
+				"session_id", sp.SessionID,
+				"profile_id", profile.Ref.ProfileID,
+				"profile_version", profile.Ref.Version,
+				"attempt", attempt+1,
+				"max_attempts", s.maxRepairAttempts+1,
+				"issue_codes", validationErrorCodes(rendered.Validation.Issues),
+				"remaining_ms", remainingMS,
+			)
+		}
 		request.PreviousDraft = &draft
 		request.RepairIssues = append([]models.ValidationIssue(nil), rendered.Validation.Issues...)
 	}
@@ -1505,6 +1533,19 @@ func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Sc
 		preview.Diff = buildArchiveDiff(*currentThought, preview)
 	}
 	return preview, nil
+}
+
+func validationErrorCodes(issues []models.ValidationIssue) []string {
+	codes := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		if issue.Severity == "warning" {
+			continue
+		}
+		if code := strings.TrimSpace(issue.Code); code != "" {
+			codes = append(codes, code)
+		}
+	}
+	return uniqueStrings(codes)
 }
 
 func applyArchiveContextValidation(preview *scratchpad.ArchivePreview, sp scratchpad.Scratchpad) {

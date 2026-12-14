@@ -43,11 +43,22 @@ func generationContext(ctx context.Context, timeout time.Duration) (context.Cont
 // WithGenerationBudget establishes the operation deadline before capability
 // waiting, generation and explicit validation repairs. Nested calls only shorten it.
 func WithGenerationBudget(ctx context.Context, provider any) (context.Context, context.CancelFunc) {
+	return WithMultiStepGenerationBudget(ctx, provider, 1)
+}
+
+// WithMultiStepGenerationBudget establishes an overall deadline for a bounded
+// sequence of distinct LLM steps (for example pre-classification plus initial
+// generation and bounded validation repairs). Each individual request remains
+// bounded by one request timeout; nested calls only shorten an existing deadline.
+func WithMultiStepGenerationBudget(ctx context.Context, provider any, steps int) (context.Context, context.CancelFunc) {
+	if steps < 1 {
+		steps = 1
+	}
 	timeout := 2 * time.Minute
 	if bounded, ok := provider.(interface{ GenerationTimeout() time.Duration }); ok {
-		timeout = bounded.GenerationTimeout()
+		timeout = generationTimeout(bounded.GenerationTimeout())
 	}
-	return generationContext(ctx, timeout)
+	return generationContext(ctx, timeout*time.Duration(steps))
 }
 
 func (p *OpenAICompatibleProvider) GenerationTimeout() time.Duration { return p.requestTimeout }
@@ -135,6 +146,7 @@ func safeDiagnostic(value string) string {
 }
 
 func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params responses.ResponseNewParams, opts ...option.RequestOption) (string, error) {
+	startedAt := time.Now()
 	ctx, cancel := generationContext(ctx, p.requestTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -179,6 +191,7 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 	if wire != "" {
 		attrs = append(attrs, "response_wire", wire)
 	}
+	attrs = append(attrs, "elapsed_ms", time.Since(startedAt).Milliseconds())
 	if err != nil {
 		failure := err
 		var providerErr ProviderError
@@ -202,6 +215,9 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 			attrs = append(attrs, "code", providerErr.Code, "gateway_code", providerErr.GatewayCode, "failure_class", providerErr.FailureClass, "feature", providerErr.Feature, "unsupported_features", providerErr.UnsupportedFeatures)
 			slog.Warn("LLM generation request failed", attrs...)
 			return "", providerErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			attrs = append(attrs, "ctx_err", ctxErr.Error())
 		}
 		slog.Warn("LLM generation request canceled", attrs...)
 		return "", failure

@@ -225,3 +225,62 @@ func TestGenerationKeepsHTTPStatusForMalformedGatewayErrors(t *testing.T) {
 		t.Fatalf("failure=%#v err=%v calls=%d", failure, err, calls.Load())
 	}
 }
+
+func TestWithMultiStepGenerationBudgetScalesAndRespectsTighterParent(t *testing.T) {
+	p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: "http://127.0.0.1:1", Timeout: 45 * time.Second}, appconfig.EmbeddingConfig{})
+
+	ctx, cancel := WithMultiStepGenerationBudget(context.Background(), p, 3)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected multi-step deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining < 130*time.Second || remaining > 136*time.Second {
+		t.Fatalf("expected ~135s multi-step budget, got %v", remaining)
+	}
+
+	tightParent, tightCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer tightCancel()
+	tightDeadline, _ := tightParent.Deadline()
+	child, childCancel := WithMultiStepGenerationBudget(tightParent, p, 3)
+	defer childCancel()
+	gotDeadline, ok := child.Deadline()
+	if !ok || !gotDeadline.Equal(tightDeadline) {
+		t.Fatalf("multi-step budget extended tighter parent deadline: got=%v want=%v", gotDeadline, tightDeadline)
+	}
+}
+
+func TestGenerationLogsElapsedAndContextErrorOnTimeout(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	unblock := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(unblock)
+		server.Close()
+	}()
+
+	p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, APIKey: "SECRET_TIMEOUT_KEY", Timeout: 80 * time.Millisecond}, appconfig.EmbeddingConfig{})
+	_, err := p.responseCompletion(context.Background(), "system", "SECRET_PROMPT_TEXT", 0.2)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	output := logs.String()
+	for _, want := range []string{"LLM generation request canceled", `"elapsed_ms"`, `"ctx_err":"context deadline exceeded"`} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("missing %s in logs: %s", want, output)
+		}
+	}
+	if strings.Contains(output, "SECRET_TIMEOUT_KEY") || strings.Contains(output, "SECRET_PROMPT_TEXT") {
+		t.Fatalf("secrets leaked in timeout log: %s", output)
+	}
+}
