@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -249,38 +250,73 @@ func TestWithMultiStepGenerationBudgetScalesAndRespectsTighterParent(t *testing.
 	if !ok || !gotDeadline.Equal(tightDeadline) {
 		t.Fatalf("multi-step budget extended tighter parent deadline: got=%v want=%v", gotDeadline, tightDeadline)
 	}
+
+	huge := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: "http://127.0.0.1:1", Timeout: 24 * time.Hour}, appconfig.EmbeddingConfig{})
+	overflowCtx, overflowCancel := WithMultiStepGenerationBudget(context.Background(), huge, math.MaxInt)
+	defer overflowCancel()
+	overflowDeadline, ok := overflowCtx.Deadline()
+	if !ok || !overflowDeadline.After(time.Now()) || overflowCtx.Err() != nil {
+		t.Fatalf("multi-step budget overflowed into expired deadline: ok=%v deadline=%v err=%v", ok, overflowDeadline, overflowCtx.Err())
+	}
 }
 
 func TestGenerationLogsElapsedAndContextErrorOnTimeout(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	t.Run("transport_error_with_live_ctx", func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
 
-	unblock := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-unblock:
-		case <-r.Context().Done():
-		}
-	}))
-	defer func() {
-		close(unblock)
-		server.Close()
-	}()
+		p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: "http://127.0.0.1:1", APIKey: "SECRET_TIMEOUT_KEY", Timeout: time.Minute}, appconfig.EmbeddingConfig{})
+		opts := append([]option.RequestOption{}, p.client.Options...)
+		opts = append(opts, option.WithMiddleware(func(r *http.Request, _ option.MiddlewareNext) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}))
+		client := openai.NewClient(opts...)
+		p.client = &client
 
-	p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, APIKey: "SECRET_TIMEOUT_KEY", Timeout: 80 * time.Millisecond}, appconfig.EmbeddingConfig{})
-	_, err := p.responseCompletion(context.Background(), "system", "SECRET_PROMPT_TEXT", 0.2)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
-	}
-	output := logs.String()
-	for _, want := range []string{"LLM generation request canceled", `"elapsed_ms"`, `"ctx_err":"context deadline exceeded"`} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("missing %s in logs: %s", want, output)
+		_, err := p.responseCompletion(context.Background(), "system", "SECRET_PROMPT_TEXT", 0.2)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 		}
-	}
-	if strings.Contains(output, "SECRET_TIMEOUT_KEY") || strings.Contains(output, "SECRET_PROMPT_TEXT") {
-		t.Fatalf("secrets leaked in timeout log: %s", output)
-	}
+		output := logs.String()
+		for _, want := range []string{"LLM generation request canceled", `"elapsed_ms"`, `"ctx_err":"context deadline exceeded"`} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("missing %s in logs: %s", want, output)
+			}
+		}
+		if strings.Contains(output, "SECRET_TIMEOUT_KEY") || strings.Contains(output, "SECRET_PROMPT_TEXT") {
+			t.Fatalf("secrets leaked in timeout log: %s", output)
+		}
+	})
+
+	t.Run("pre_expired_ctx_logs_without_http", func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
+
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+		}))
+		defer server.Close()
+
+		p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, APIKey: "SECRET_PREEXPIRED_KEY", Timeout: time.Minute}, appconfig.EmbeddingConfig{})
+		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := p.responseCompletion(expired, "system", "SECRET_PROMPT_TEXT", 0.2)
+		if !errors.Is(err, context.DeadlineExceeded) || calls.Load() != 0 {
+			t.Fatalf("expected pre-expired deadline without HTTP call, got calls=%d err=%v", calls.Load(), err)
+		}
+		output := logs.String()
+		for _, want := range []string{"LLM generation request canceled", `"elapsed_ms"`, `"ctx_err":"context deadline exceeded"`} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("missing %s in pre-expired log: %s", want, output)
+			}
+		}
+		if strings.Contains(output, "SECRET_PREEXPIRED_KEY") || strings.Contains(output, "SECRET_PROMPT_TEXT") {
+			t.Fatalf("secrets leaked in pre-expired log: %s", output)
+		}
+	})
 }

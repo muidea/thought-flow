@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"thoughtflow/internal/pkg/ai"
@@ -102,7 +103,11 @@ func (s *Service) captureArchiveTimeout() time.Duration {
 	// Budget at most one pre-classification call plus (1 initial + repairs)
 	// sequential generation calls. Each individual LLM call remains constrained
 	// to one request timeout.
-	return perCall * time.Duration(repairs+2)
+	steps := time.Duration(repairs) + 2
+	if steps < 2 || perCall > time.Duration(math.MaxInt64)/steps {
+		return time.Duration(math.MaxInt64)
+	}
+	return perCall * steps
 }
 
 func (s *Service) startCaptureArchive(sp scratchpad.Scratchpad) error {

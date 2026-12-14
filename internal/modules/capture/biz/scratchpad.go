@@ -1335,7 +1335,7 @@ func equalStringSets(left, right []string) bool {
 }
 
 func (s *ScratchpadService) MaxRepairAttempts() int {
-	if s == nil || s.maxRepairAttempts < 0 {
+	if s == nil || s.profiles == nil || s.maxRepairAttempts < 0 {
 		return 0
 	}
 	return s.maxRepairAttempts

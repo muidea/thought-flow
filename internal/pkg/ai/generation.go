@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
@@ -46,19 +47,42 @@ func WithGenerationBudget(ctx context.Context, provider any) (context.Context, c
 	return WithMultiStepGenerationBudget(ctx, provider, 1)
 }
 
+func scaleGenerationTimeout(timeout time.Duration, steps int) time.Duration {
+	if steps < 1 {
+		steps = 1
+	}
+	base := generationTimeout(timeout)
+	multiplier := time.Duration(steps)
+	if base > time.Duration(math.MaxInt64)/multiplier {
+		return time.Duration(math.MaxInt64)
+	}
+	return base * multiplier
+}
+
 // WithMultiStepGenerationBudget establishes an overall deadline for a bounded
 // sequence of distinct LLM steps (for example pre-classification plus initial
 // generation and bounded validation repairs). Each individual request remains
 // bounded by one request timeout; nested calls only shorten an existing deadline.
 func WithMultiStepGenerationBudget(ctx context.Context, provider any, steps int) (context.Context, context.CancelFunc) {
-	if steps < 1 {
-		steps = 1
-	}
 	timeout := 2 * time.Minute
 	if bounded, ok := provider.(interface{ GenerationTimeout() time.Duration }); ok {
-		timeout = generationTimeout(bounded.GenerationTimeout())
+		timeout = bounded.GenerationTimeout()
 	}
-	return generationContext(ctx, timeout*time.Duration(steps))
+	return generationContext(ctx, scaleGenerationTimeout(timeout, steps))
+}
+
+func contextCancelReason(ctx context.Context, err error) string {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err().Error()
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded.Error()
+	case errors.Is(err, context.Canceled):
+		return context.Canceled.Error()
+	default:
+		return ""
+	}
 }
 
 func (p *OpenAICompatibleProvider) GenerationTimeout() time.Duration { return p.requestTimeout }
@@ -149,9 +173,6 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 	startedAt := time.Now()
 	ctx, cancel := generationContext(ctx, p.requestTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	requestID := models.NewEventID(time.Now())
 	var response *http.Response
 	var raw *http.Response
@@ -159,6 +180,15 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 	requiredJSON, _ := ctx.Value(requiredJSONKey{}).(bool)
 	cacheNamespace, _ := ctx.Value(cacheSessionKey{}).(string)
 	cacheSessionID := p.cacheSessionID(cacheNamespace)
+	if err := ctx.Err(); err != nil {
+		attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", params.Text.Format.OfJSONObject != nil, "json_required", requiredJSON}
+		if cacheSessionID != "" {
+			attrs = append(attrs, "cache_session_id", cacheSessionID)
+		}
+		attrs = append(attrs, "elapsed_ms", time.Since(startedAt).Milliseconds(), "ctx_err", err.Error())
+		slog.Warn("LLM generation request canceled", attrs...)
+		return "", err
+	}
 	// Force zero SDK retries even if a caller supplies different request options.
 	opts = append(opts, option.WithMaxRetries(0), option.WithHeader("X-Request-ID", requestID),
 		option.WithHeader("Accept", "application/json"), option.WithJSONSet("stream", false),
@@ -216,8 +246,8 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 			slog.Warn("LLM generation request failed", attrs...)
 			return "", providerErr
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			attrs = append(attrs, "ctx_err", ctxErr.Error())
+		if reason := contextCancelReason(ctx, failure); reason != "" {
+			attrs = append(attrs, "ctx_err", reason)
 		}
 		slog.Warn("LLM generation request canceled", attrs...)
 		return "", failure

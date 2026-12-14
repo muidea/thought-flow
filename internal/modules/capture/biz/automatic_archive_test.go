@@ -442,6 +442,36 @@ func TestAppendMessageReturnsArchiveStrategyBeforeEnrichment(t *testing.T) {
 	}
 }
 
+type deadlineRecordingRepairGenerator struct {
+	perCall   time.Duration
+	first     models.DocumentDraft
+	repaired  models.DocumentDraft
+	deadlines []time.Time
+	starts    []time.Time
+	failFirst error
+}
+
+func (g *deadlineRecordingRepairGenerator) GenerationTimeout() time.Duration { return g.perCall }
+
+func (g *deadlineRecordingRepairGenerator) GenerateDocument(ctx context.Context, _ ai.DocumentGenerationRequest) (models.DocumentDraft, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return models.DocumentDraft{}, errors.New("missing attempt deadline")
+	}
+	g.starts = append(g.starts, time.Now())
+	g.deadlines = append(g.deadlines, deadline)
+	if len(g.deadlines) == 1 {
+		if g.failFirst != nil {
+			return models.DocumentDraft{}, g.failFirst
+		}
+		// Advance wall clock slightly so attempt 2's fresh per-call deadline
+		// is strictly later than attempt 1's deadline (unlike a shared single-call budget).
+		time.Sleep(15 * time.Millisecond)
+		return g.first, nil
+	}
+	return g.repaired, nil
+}
+
 func TestPrepareArchiveGivesEachRepairAttemptFullRequestTimeout(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
@@ -465,36 +495,13 @@ func TestPrepareArchiveGivesEachRepairAttemptFullRequestTimeout(t *testing.T) {
 		"example":    {Content: firstDraft.Sections["example"].Content + "\n\n以上示例均为示意，未运行验证。"},
 		"conclusion": firstDraft.Sections["conclusion"],
 	}
-	firstRaw, _ := json.Marshal(firstDraft)
-	repairedRaw, _ := json.Marshal(repairedDraft)
 
-	const singleTimeout = 300 * time.Millisecond
-	const attemptDelay = 190 * time.Millisecond
-
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		select {
-		case <-time.After(attemptDelay):
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if n == 1 {
-			_ = json.NewEncoder(w).Encode(llmfixture.Response(string(firstRaw)))
-			return
-		}
-		_ = json.NewEncoder(w).Encode(llmfixture.Response(string(repairedRaw)))
-	}))
-	defer server.Close()
+	const perCall = 30 * time.Second
+	gen := &deadlineRecordingRepairGenerator{perCall: perCall, first: firstDraft, repaired: repairedDraft}
 
 	svc, _, _ := archiveFixture(t, "builtin.note", 1)
 	svc.maxRepairAttempts = 2
-	svc.documentGenerator = ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
-		BaseURL:   server.URL,
-		ChatModel: "slow-repair-model",
-		Timeout:   singleTimeout,
-	}, appconfig.EmbeddingConfig{})
+	svc.documentGenerator = gen
 
 	sp := scratchpad.Scratchpad{
 		SessionID:       "repair-budget",
@@ -517,8 +524,17 @@ func TestPrepareArchiveGivesEachRepairAttemptFullRequestTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareArchive failed across bounded repair: %v", err)
 	}
-	if calls.Load() != 2 || preview.Validation.Status != models.ArchiveValidationValid || preview.Validation.RepairCount != 1 {
-		t.Fatalf("unexpected repair outcome: calls=%d validation=%+v", calls.Load(), preview.Validation)
+	if len(gen.deadlines) != 2 || preview.Validation.Status != models.ArchiveValidationValid || preview.Validation.RepairCount != 1 {
+		t.Fatalf("unexpected repair outcome: attempts=%d validation=%+v", len(gen.deadlines), preview.Validation)
+	}
+	for i, deadline := range gen.deadlines {
+		budget := deadline.Sub(gen.starts[i])
+		if budget < perCall-2*time.Second || budget > perCall+time.Second {
+			t.Fatalf("attempt %d budget = %v, want ~%v", i+1, budget, perCall)
+		}
+	}
+	if !gen.deadlines[1].After(gen.deadlines[0]) {
+		t.Fatalf("repair attempt shared first attempt deadline: first=%v second=%v", gen.deadlines[0], gen.deadlines[1])
 	}
 	logOutput := logs.String()
 	for _, want := range []string{"archive document validation failed; starting bounded repair", "tutorial_execution_disclosure", `"attempt":1`} {
@@ -527,32 +543,26 @@ func TestPrepareArchiveGivesEachRepairAttemptFullRequestTimeout(t *testing.T) {
 		}
 	}
 
-	// Single hung attempt must still fail at one request timeout without retrying.
-	var hungCalls atomic.Int32
-	unblock := make(chan struct{})
-	hungServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hungCalls.Add(1)
-		select {
-		case <-unblock:
-		case <-r.Context().Done():
-		}
-	}))
-	defer func() {
-		close(unblock)
-		hungServer.Close()
-	}()
-	svc.documentGenerator = ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
-		BaseURL:   hungServer.URL,
-		ChatModel: "hung-model",
-		Timeout:   120 * time.Millisecond,
-	}, appconfig.EmbeddingConfig{})
-	started := time.Now()
-	_, err = svc.PrepareArchive(context.Background(), sp, nil)
-	elapsed := time.Since(started)
-	if !errors.Is(err, context.DeadlineExceeded) || hungCalls.Load() != 1 {
-		t.Fatalf("expected single-attempt deadline exceeded without retry, got calls=%d err=%v", hungCalls.Load(), err)
+	// Tighter caller deadline must never be extended across attempts.
+	tightCtx, tightCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer tightCancel()
+	tightDeadline, _ := tightCtx.Deadline()
+	tightGen := &deadlineRecordingRepairGenerator{perCall: perCall, first: firstDraft, repaired: repairedDraft}
+	svc.documentGenerator = tightGen
+	if _, err := svc.PrepareArchive(tightCtx, sp, nil); err != nil {
+		t.Fatalf("PrepareArchive with tighter parent failed: %v", err)
 	}
-	if elapsed >= 300*time.Millisecond {
-		t.Fatalf("single hung attempt exceeded single-request budget: elapsed=%v", elapsed)
+	for i, deadline := range tightGen.deadlines {
+		if !deadline.Equal(tightDeadline) {
+			t.Fatalf("attempt %d extended tighter parent deadline: got=%v want=%v", i+1, deadline, tightDeadline)
+		}
+	}
+
+	// DeadlineExceeded on attempt 1 must abort immediately without retrying.
+	failGen := &deadlineRecordingRepairGenerator{perCall: perCall, failFirst: context.DeadlineExceeded}
+	svc.documentGenerator = failGen
+	_, err = svc.PrepareArchive(context.Background(), sp, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || len(failGen.deadlines) != 1 {
+		t.Fatalf("expected immediate deadline failure without retry, got attempts=%d err=%v", len(failGen.deadlines), err)
 	}
 }

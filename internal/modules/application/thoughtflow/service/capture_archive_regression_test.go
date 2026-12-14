@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +17,6 @@ import (
 	"thoughtflow/internal/pkg/documentprofile"
 	"thoughtflow/internal/pkg/models"
 	"thoughtflow/internal/pkg/scratchpad"
-	"thoughtflow/internal/testutil/llmfixture"
 )
 
 type auditBlockingGenerator struct{ started, release chan struct{} }
@@ -247,6 +246,30 @@ func TestArchiveStartupDoesNotRegenerateUnknownCompletion(t *testing.T) {
 	}
 }
 
+type archiveBudgetRecordingGenerator struct {
+	perCall   time.Duration
+	first     models.DocumentDraft
+	repaired  models.DocumentDraft
+	deadlines []time.Time
+	starts    []time.Time
+}
+
+func (g *archiveBudgetRecordingGenerator) GenerationTimeout() time.Duration { return g.perCall }
+
+func (g *archiveBudgetRecordingGenerator) GenerateDocument(ctx context.Context, _ ai.DocumentGenerationRequest) (models.DocumentDraft, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return models.DocumentDraft{}, errors.New("missing generation deadline")
+	}
+	g.starts = append(g.starts, time.Now())
+	g.deadlines = append(g.deadlines, deadline)
+	if len(g.deadlines) == 1 {
+		time.Sleep(15 * time.Millisecond)
+		return g.first, nil
+	}
+	return g.repaired, nil
+}
+
 func TestStartCaptureArchiveMultiStepBudgetCoversSlowFirstAttemptAndRepair(t *testing.T) {
 	root := t.TempDir()
 	store := scratchpad.New(filepath.Join(root, "sessions"))
@@ -271,38 +294,18 @@ func TestStartCaptureArchiveMultiStepBudgetCoversSlowFirstAttemptAndRepair(t *te
 		"example":    {Content: firstDraft.Sections["example"].Content + "\n\n注：示例未运行验证。"},
 		"conclusion": firstDraft.Sections["conclusion"],
 	}
-	firstRaw, _ := json.Marshal(firstDraft)
-	repairedRaw, _ := json.Marshal(repairedDraft)
 
-	const perCallTimeout = 300 * time.Millisecond
-	const attemptDelay = 190 * time.Millisecond
-
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		select {
-		case <-time.After(attemptDelay):
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if n == 1 {
-			_ = json.NewEncoder(w).Encode(llmfixture.Response(string(firstRaw)))
-			return
-		}
-		_ = json.NewEncoder(w).Encode(llmfixture.Response(string(repairedRaw)))
-	}))
-	defer server.Close()
+	const perCallTimeout = 30 * time.Second
+	gen := &archiveBudgetRecordingGenerator{
+		perCall:  perCallTimeout,
+		first:    firstDraft,
+		repaired: repairedDraft,
+	}
 
 	capture := capturebiz.NewService(&models.Workspace{ID: "test", RootPath: root}, nil, nil)
-	provider := ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
-		BaseURL:   server.URL,
-		ChatModel: "slow-repair-model",
-		Timeout:   perCallTimeout,
-	}, appconfig.EmbeddingConfig{})
 	svc := capturebiz.NewScratchpadService(store,
 		capturebiz.WithCapture(capture),
-		capturebiz.WithDocumentProfiles(registry, provider, 10, 2),
+		capturebiz.WithDocumentProfiles(registry, gen, 10, 2),
 	)
 	if _, err := store.Save(scratchpad.Scratchpad{
 		SessionID:       "slow-repair",
@@ -336,6 +339,26 @@ func TestStartCaptureArchiveMultiStepBudgetCoversSlowFirstAttemptAndRepair(t *te
 	if got := handler.captureArchiveTimeout(); got != 4*perCallTimeout {
 		t.Fatalf("captureArchiveTimeout() = %v, want %v", got, 4*perCallTimeout)
 	}
+	// Disabled document profiles should not inflate repair steps from default struct state.
+	noProfilesSvc := capturebiz.NewScratchpadService(store)
+	noProfilesHandler := &Service{
+		scratchpadSvc: noProfilesSvc,
+		config:        appconfig.Config{LLM: appconfig.LLMConfig{Timeout: perCallTimeout}},
+	}
+	if got := noProfilesHandler.captureArchiveTimeout(); got != 2*perCallTimeout {
+		t.Fatalf("captureArchiveTimeout() without profiles = %v, want %v", got, 2*perCallTimeout)
+	}
+	// Overflowing configuration values must clamp safely to a positive duration.
+	overflowHandler := &Service{
+		config: appconfig.Config{
+			LLM:              appconfig.LLMConfig{Timeout: 24 * time.Hour},
+			DocumentProfiles: appconfig.DocumentProfilesConfig{MaxRepairAttempts: math.MaxInt},
+		},
+	}
+	if got := overflowHandler.captureArchiveTimeout(); got <= 0 {
+		t.Fatalf("captureArchiveTimeout() overflowed: %v", got)
+	}
+
 	sp, err := svc.BeginPreview("slow-repair", true)
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +370,16 @@ func TestStartCaptureArchiveMultiStepBudgetCoversSlowFirstAttemptAndRepair(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 2 || final.Operation == nil || final.Operation.State != "saved" || final.CommittedThoughtID == "" {
-		t.Fatalf("multi-step archive did not finish across repair: calls=%d op=%+v thought=%q", calls.Load(), final.Operation, final.CommittedThoughtID)
+	if len(gen.deadlines) != 2 || final.Operation == nil || final.Operation.State != "saved" || final.CommittedThoughtID == "" {
+		t.Fatalf("multi-step archive did not finish across repair: attempts=%d op=%+v thought=%q", len(gen.deadlines), final.Operation, final.CommittedThoughtID)
+	}
+	for i, deadline := range gen.deadlines {
+		budget := deadline.Sub(gen.starts[i])
+		if budget < perCallTimeout-2*time.Second || budget > perCallTimeout+time.Second {
+			t.Fatalf("attempt %d budget = %v, want ~%v", i+1, budget, perCallTimeout)
+		}
+	}
+	if !gen.deadlines[1].After(gen.deadlines[0]) {
+		t.Fatalf("repair attempt shared first attempt deadline: first=%v second=%v", gen.deadlines[0], gen.deadlines[1])
 	}
 }
