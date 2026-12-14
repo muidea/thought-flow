@@ -47,8 +47,8 @@ func TestCacheSessionIdentityIsolationAndRequestIDUniqueness(t *testing.T) {
 	p2 := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, APIKey: "secret-key-2", ChatModel: "gpt-test-other", Timeout: time.Second}, appconfig.EmbeddingConfig{})
 	p3 := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL + "/alt", APIKey: "secret-key-1", ChatModel: "gpt-test", Timeout: time.Second}, appconfig.EmbeddingConfig{})
 
-	ctxA := WithCacheSession(context.Background(), "set:set-1:capture:sess-1")
-	ctxB := WithCacheSession(context.Background(), "set:set-2:capture:sess-2")
+	ctxA := WithCacheSession(context.Background(), "set:set-alpha:capture:raw-session-alpha")
+	ctxB := WithCacheSession(context.Background(), "set:set-beta:capture:raw-session-beta")
 
 	if _, err := p1.responseCompletion(ctxA, "sys", "u1", 0.2); err != nil {
 		t.Fatal(err)
@@ -91,8 +91,14 @@ func TestCacheSessionIdentityIsolationAndRequestIDUniqueness(t *testing.T) {
 		if item.store {
 			t.Fatalf("call %d set store=true", i)
 		}
-		if strings.Contains(item.sessionID, "secret-key") || strings.Contains(item.sessionID, "sess-1") {
-			t.Fatalf("session ID leaked secret or raw namespace: %q", item.sessionID)
+		if item.sessionID != "" {
+			if !strings.HasPrefix(item.sessionID, "tf-sess-") || len(item.sessionID) != len("tf-sess-")+32 {
+				t.Fatalf("call %d emitted malformed session ID: %q", i, item.sessionID)
+			}
+			digest := strings.TrimPrefix(item.sessionID, "tf-sess-")
+			if strings.Contains(digest, "secret") || strings.Contains(item.sessionID, "secret-key") || strings.Contains(item.sessionID, "set-alpha") || strings.Contains(item.sessionID, "raw-session") {
+				t.Fatalf("session ID leaked secret or raw namespace: %q", item.sessionID)
+			}
 		}
 	}
 }
