@@ -213,6 +213,9 @@ func TestPrepareArchivePersistsPrivateJSONDiagnosticOnSectionStringFailure(t *te
 	if strings.Contains(err.Error()+logs.String(), "PRIVATE-ARCHIVE-CANARY") {
 		t.Fatal("raw model completion leaked to error or ordinary logs")
 	}
+	if !strings.Contains(logs.String(), "persisted private capture JSON diagnostic") || !strings.Contains(logs.String(), "diagnostic_path=.content-registry/private/capture/") {
+		t.Fatalf("missing safe diagnostic path log: %s", logs.String())
+	}
 
 	paths, err := filepath.Glob(filepath.Join(root, ".content-registry/private/capture/*/diagnostics/*.json"))
 	if err != nil || len(paths) != 1 {
@@ -237,5 +240,69 @@ func TestPrepareArchivePersistsPrivateJSONDiagnosticOnSectionStringFailure(t *te
 	}
 	if record.SessionID != sp.SessionID || record.InputGeneration != sp.InputGeneration || record.Stage != "archive_document" || record.Response.RequestID != requestID || record.Response.Content != rawModelJSON || record.Response.ResponseHash != models.ContentHash(rawModelJSON) {
 		t.Fatalf("unexpected private diagnostic record: %+v", record)
+	}
+}
+
+func TestPrepareAutomaticArchiveContextPersistsPrivateJSONDiagnostic(t *testing.T) {
+	const requestID = "auto-archive-context-bad-json"
+	const rawModelJSON = `{"assistant_reply":"ok","document_parameters":{"purpose":{"nested":"PRIVATE-AUTO-CANARY"}}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-ID", requestID)
+		_ = json.NewEncoder(w).Encode(llmfixture.Response(rawModelJSON))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	registry, err := documentprofile.NewRegistry("", models.DocumentProfileBuiltinNote, documentprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, Timeout: time.Second}, appconfig.EmbeddingConfig{})
+	store := scratchpad.New(filepath.Join(root, "sessions"))
+	sp, err := store.Save(scratchpad.Scratchpad{
+		SessionID:       "auto-diag-session",
+		InputGeneration: 3,
+		Content:         "需要归档这段素材",
+		Messages:        []scratchpad.Message{{Role: "user", Text: "需要归档这段素材"}},
+		Operation:       &scratchpad.ArchiveOperation{ID: "op-auto-1", State: "preparing", InputGeneration: 3, AutoCommit: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewScratchpadService(
+		store,
+		WithCaptureContextProvider(provider),
+		WithDocumentProfiles(registry, provider, 10, 2),
+		WithCaptureJSONDiagnostics(root),
+		WithCaptureContextRetryDelays(0),
+	)
+
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previousLogger)
+
+	_, err = svc.PrepareAutomaticArchive(context.Background(), sp)
+	if err == nil {
+		t.Fatal("expected automatic archive context JSON failure")
+	}
+	if strings.Contains(err.Error()+logs.String(), "PRIVATE-AUTO-CANARY") {
+		t.Fatal("raw model completion leaked to error or logs")
+	}
+	paths, err := filepath.Glob(filepath.Join(root, ".content-registry/private/capture/*/diagnostics/*.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected 1 private diagnostic file from automatic archive context, got %v (err=%v)", paths, err)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		Stage    string                    `json:"stage"`
+		Response ai.JSONResponseDiagnostic `json:"response"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil || record.Stage != "capture_context" || record.Response.RequestID != requestID || record.Response.Content != rawModelJSON {
+		t.Fatalf("unexpected automatic archive diagnostic record: %+v (err=%v)", record, err)
 	}
 }

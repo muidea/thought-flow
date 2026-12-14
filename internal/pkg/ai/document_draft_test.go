@@ -64,8 +64,11 @@ func TestDocumentGenerationUsesExactProfileSchemaAndWholeResponse(t *testing.T) 
 				} else {
 					assertDocumentDraftSchema(t, payload.Schema, profile)
 				}
-				if !strings.Contains(request.Input[0].Content, `Exact JSON shape example:`) || !strings.Contains(request.Input[0].Content, `Invalid shape that will be rejected:`) {
-					t.Error("system prompt missing explicit DocumentSection positive/negative shape guidance")
+				if !strings.Contains(request.Input[0].Content, `Exact JSON shape example:`) || !strings.Contains(request.Input[0].Content, `never omit the {"content": "..."} wrapper`) {
+					t.Error("system prompt missing explicit DocumentSection wrapper guidance")
+				}
+				if strings.Contains(request.Input[0].Content, `Invalid shape that will be rejected:`) {
+					t.Error("system prompt should not print literal invalid JSON example")
 				}
 				if !strings.Contains(request.Input[1].Content, `Required output JSON skeleton`) || !strings.Contains(request.Input[1].Content, `"scope":{"content":"Markdown body string"}`) {
 					t.Error("user prompt missing concrete profile section skeleton")

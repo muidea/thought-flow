@@ -454,7 +454,7 @@ func (s *ScratchpadService) prepareAutomaticArchiveContext(ctx context.Context, 
 		AvailableProfiles: s.availableProfileDescriptors(sp), ExistingProfile: s.existingProfile(sp),
 	})
 	if err != nil {
-		return sp, err
+		return sp, s.persistCaptureJSONFailureStage(sp.SessionID, sp.InputGeneration, "capture_context", err)
 	}
 	if err := s.validateContextProfile(&result, sp); err != nil {
 		return sp, err

@@ -169,6 +169,9 @@ func TestGenerateDocumentPlacesSharedPrefixBeforeMemberTask(t *testing.T) {
 	if !strings.Contains(payloads[0].Input[1].Content, shared) || payloads[0].Input[2].Content == payloads[1].Input[2].Content {
 		t.Fatalf("per-member message did not isolate shared vs task content")
 	}
+	if !strings.Contains(payloads[0].Input[2].Content, "Required output JSON skeleton") || strings.Contains(payloads[0].Input[1].Content, "Required output JSON skeleton") {
+		t.Fatalf("shared-prefix task message missing isolated output skeleton")
+	}
 	if len(payloads[2].Input) != 2 {
 		t.Fatalf("single-doc call without SharedPrefix must stay 2 messages, got %d", len(payloads[2].Input))
 	}

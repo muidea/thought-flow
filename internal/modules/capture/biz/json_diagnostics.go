@@ -3,6 +3,7 @@ package biz
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"thoughtflow/internal/pkg/ai"
@@ -25,7 +26,7 @@ func (s *ScratchpadService) persistCaptureJSONFailureStage(session string, gener
 	// Hash identities rather than using user-controlled session or gateway
 	// header text as a filesystem component.
 	sessionKey := strings.TrimPrefix(models.ContentHash(session), "sha256:")
-	responseKey := strings.TrimPrefix(models.ContentHash(diagnostic.RequestID+"\n"+diagnostic.ResponseHash), "sha256:")
+	responseKey := strings.TrimPrefix(models.ContentHash(stage+"\n"+diagnostic.RequestID+"\n"+diagnostic.ResponseHash), "sha256:")
 	path := fmt.Sprintf(".content-registry/private/capture/%s/diagnostics/%d-%s.json", sessionKey, generation, responseKey)
 	record := struct {
 		SessionID       string                    `json:"session_id"`
@@ -36,5 +37,6 @@ func (s *ScratchpadService) persistCaptureJSONFailureStage(session string, gener
 	if err := objectlocation.WriteJSON(s.jsonDiagnosticRoot, path, record, true); err != nil {
 		return errors.Join(failure, fmt.Errorf("persist private capture JSON response diagnostic: %w", err))
 	}
+	slog.Info("persisted private capture JSON diagnostic", "stage", stage, "request_id", diagnostic.RequestID, "diagnostic_path", path)
 	return failure
 }
