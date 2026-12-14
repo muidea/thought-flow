@@ -19,6 +19,7 @@ import (
 
 	"thoughtflow/internal/pkg/ai"
 	"thoughtflow/internal/pkg/appconfig"
+	"thoughtflow/internal/pkg/documentprofile"
 	"thoughtflow/internal/pkg/models"
 	"thoughtflow/internal/pkg/scratchpad"
 )
@@ -145,5 +146,96 @@ func TestCaptureDiagnosticSymlinkCannotExposeFailedResponse(t *testing.T) {
 	entries, err := os.ReadDir(outside)
 	if err != nil || len(entries) != 0 {
 		t.Fatal("private capture output escaped workspace", err)
+	}
+}
+
+func TestPrepareArchivePersistsPrivateJSONDiagnosticOnSectionStringFailure(t *testing.T) {
+	const requestID = "archive-section-string-request"
+	const rawModelJSON = `{"title":"写给 LLM 的 PRD","summary":"摘要","sections":{"lead":"PRIVATE-ARCHIVE-CANARY","body":"正文","example":"示例","conclusion":"结语"},"references":[],"assumptions":[]}`
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-ID", requestID)
+		_ = json.NewEncoder(w).Encode(llmfixture.Response(rawModelJSON))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	registry, err := documentprofile.NewRegistry("", models.DocumentProfileBuiltinNote, documentprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := ai.NewOpenAICompatibleProvider(appconfig.LLMConfig{
+		BaseURL:   server.URL,
+		ChatModel: "strict-archive-model",
+		Timeout:   time.Second,
+	}, appconfig.EmbeddingConfig{})
+	svc := NewScratchpadService(
+		newMemoryScratchpad(),
+		WithDocumentProfiles(registry, provider, 10, 2),
+		WithCaptureJSONDiagnostics(root),
+	)
+
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previousLogger)
+
+	sp := scratchpad.Scratchpad{
+		SessionID:       "archive-diag-session",
+		InputGeneration: 12,
+		ArchiveStrategy: scratchpad.ArchiveStrategyNew,
+		SessionContext: scratchpad.SessionContext{
+			CandidateTitle:          "写给 LLM 的 PRD",
+			CandidateBody:           "讨论如何编写面向 LLM 的 PRD。",
+			CandidateProfileID:      "builtin.blog-post",
+			CandidateProfileVersion: 2,
+			DocumentParameters: map[string]string{
+				"audience":     "工程师",
+				"core_message": "可执行规格说明书",
+				"purpose":      "技术分享",
+				"subtype":      "tutorial",
+			},
+		},
+	}
+	_, err = svc.PrepareArchive(context.Background(), sp, nil)
+	if err == nil {
+		t.Fatal("expected section-string failure")
+	}
+	var failure ai.ProviderError
+	if !errors.As(err, &failure) || failure.Code != "thoughtflow.ai.invalid_json_response" || failure.Reason != "invalid_field_type" || failure.Field != "sections" || failure.RequestID != requestID {
+		t.Fatalf("unexpected error: %#v (%v)", failure, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected no automatic retry on invalid section type, got calls=%d", calls.Load())
+	}
+	if strings.Contains(err.Error()+logs.String(), "PRIVATE-ARCHIVE-CANARY") {
+		t.Fatal("raw model completion leaked to error or ordinary logs")
+	}
+
+	paths, err := filepath.Glob(filepath.Join(root, ".content-registry/private/capture/*/diagnostics/*.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected 1 private archive diagnostic file, got %v (err=%v)", paths, err)
+	}
+	info, err := os.Stat(paths[0])
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("unexpected diagnostic permissions: %v (err=%v)", info.Mode().Perm(), err)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		SessionID       string                    `json:"session_id"`
+		InputGeneration uint64                    `json:"input_generation"`
+		Stage           string                    `json:"stage"`
+		Response        ai.JSONResponseDiagnostic `json:"response"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.SessionID != sp.SessionID || record.InputGeneration != sp.InputGeneration || record.Stage != "archive_document" || record.Response.RequestID != requestID || record.Response.Content != rawModelJSON || record.Response.ResponseHash != models.ContentHash(rawModelJSON) {
+		t.Fatalf("unexpected private diagnostic record: %+v", record)
 	}
 }

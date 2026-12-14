@@ -1435,6 +1435,7 @@ func (s *ScratchpadService) PrepareArchive(ctx context.Context, sp scratchpad.Sc
 		draft, err = generator.GenerateDocument(attemptCtx, request)
 		attemptCancel()
 		if err != nil {
+			err = s.persistCaptureJSONFailureStage(sp.SessionID, sp.InputGeneration, "archive_document", err)
 			if !recoverableArchiveDocumentGenerationError(err) {
 				return scratchpad.ArchivePreview{}, fmt.Errorf("capture: generate archive document: %w", err)
 			}
