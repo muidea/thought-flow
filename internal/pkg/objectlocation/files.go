@@ -141,8 +141,8 @@ func SyncDir(path string) error {
 }
 
 var (
-	linkFile          = os.Link
-	syncExclusiveFile = func(f *os.File) error { return f.Sync() }
+	linkFile   = os.Link
+	renameFile = os.Rename
 )
 
 type exclusivePathLock struct {
@@ -183,7 +183,8 @@ func lockExclusiveTargetPath(path string) func() {
 
 // PublishFileExclusive writes data to targetPath without overwriting an existing file.
 // It uses a staged temporary file plus hard link on POSIX filesystems and falls back
-// to locked O_CREATE|O_EXCL when hard links are unsupported (e.g. CIFS/SMB nounix mounts).
+// to per-path-locked Lstat plus atomic Rename of the synced temp file when hard links
+// are unsupported (e.g. CIFS/SMB nounix mounts).
 func PublishFileExclusive(targetPath string, data []byte, mode os.FileMode, tmpPattern string) error {
 	if mode == 0 {
 		mode = 0o600
@@ -221,27 +222,16 @@ func PublishFileExclusive(targetPath string, data []byte, mode os.FileMode, tmpP
 		return err
 	}
 
-	_ = os.Remove(tmpPath)
 	unlock := lockExclusiveTargetPath(targetPath)
 	defer unlock()
 
-	dst, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return err
+	if _, statErr := os.Lstat(targetPath); statErr == nil {
+		return &os.LinkError{Op: "link", Old: tmpPath, New: targetPath, Err: os.ErrExist}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
-	if err = dst.Chmod(mode); err == nil {
-		_, err = dst.Write(data)
-	}
-	if err == nil {
-		err = syncExclusiveFile(dst)
-	}
-	closeErr = dst.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(targetPath)
-		return err
+	if renameErr := renameFile(tmpPath, targetPath); renameErr != nil {
+		return renameErr
 	}
 	return SyncDir(dir)
 }

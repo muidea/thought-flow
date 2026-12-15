@@ -190,7 +190,7 @@ func (s *Store) immutableBytes(path string, raw []byte, private bool) error {
 	if e = os.MkdirAll(filepath.Dir(target), mode); e != nil {
 		return e
 	}
-	if e = objectlocation.PublishFileExclusive(target, raw, 0600, ".immutable-*"); e != nil {
+	if e = objectlocation.PublishFileExclusive(target, raw, 0o600, ".immutable-*"); e != nil {
 		if os.IsExist(e) {
 			return s.immutableBytes(path, raw, private)
 		}

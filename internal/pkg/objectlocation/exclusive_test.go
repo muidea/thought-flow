@@ -246,23 +246,23 @@ func TestPublishFileExclusiveFallbackConcurrentExclusivity(t *testing.T) {
 	}
 }
 
-func TestPublishFileExclusiveFallbackCleansUpOnWriteError(t *testing.T) {
+func TestPublishFileExclusiveFallbackCleansUpOnRenameError(t *testing.T) {
 	prevLink := linkFile
-	prevSync := syncExclusiveFile
+	prevRename := renameFile
 	linkFile = func(oldname, newname string) error {
 		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EOPNOTSUPP}
 	}
-	injectedErr := errors.New("injected fallback sync failure")
-	failSync := true
-	syncExclusiveFile = func(f *os.File) error {
-		if failSync {
+	injectedErr := errors.New("injected fallback rename failure")
+	failRename := true
+	renameFile = func(oldpath, newpath string) error {
+		if failRename {
 			return injectedErr
 		}
-		return f.Sync()
+		return os.Rename(oldpath, newpath)
 	}
 	t.Cleanup(func() {
 		linkFile = prevLink
-		syncExclusiveFile = prevSync
+		renameFile = prevRename
 	})
 
 	dir := t.TempDir()
@@ -272,10 +272,17 @@ func TestPublishFileExclusiveFallbackCleansUpOnWriteError(t *testing.T) {
 		t.Fatalf("PublishFileExclusive() error = %v, want %v", err, injectedErr)
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("target should have been removed after fallback sync error: %v", err)
+		t.Fatalf("target should not exist after fallback rename error: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected staged temp file cleanup after rename failure, got %v", entries)
 	}
 
-	failSync = false
+	failRename = false
 	want := []byte("complete\n")
 	if err := PublishFileExclusive(target, want, 0o600, ".record-*"); err != nil {
 		t.Fatalf("retry PublishFileExclusive() error = %v", err)
@@ -286,5 +293,59 @@ func TestPublishFileExclusiveFallbackCleansUpOnWriteError(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("retry content mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestPublishFileExclusiveFallbackNeverExposesPartialBytes(t *testing.T) {
+	prevLink := linkFile
+	linkFile = func(oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EOPNOTSUPP}
+	}
+	t.Cleanup(func() { linkFile = prevLink })
+
+	dir := t.TempDir()
+	want := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	for i := range 50 {
+		target := filepath.Join(dir, fmt.Sprintf("atomic-%02d.dat", i))
+		ready := make(chan struct{})
+		stop := make(chan struct{})
+		readErrCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var once sync.Once
+			for {
+				got, err := os.ReadFile(target)
+				once.Do(func() { close(ready) })
+				if err == nil {
+					if !bytes.Equal(got, want) {
+						readErrCh <- fmt.Errorf("iteration %d: observed partial bytes len=%d want=%d", idx, len(got), len(want))
+						return
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					readErrCh <- fmt.Errorf("iteration %d: unexpected read error: %w", idx, err)
+					return
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}(i)
+
+		<-ready
+		err := PublishFileExclusive(target, want, 0o600, ".record-*")
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("iteration %d: PublishFileExclusive() error = %v", i, err)
+		}
+		select {
+		case rerr := <-readErrCh:
+			t.Fatal(rerr)
+		default:
+		}
 	}
 }
