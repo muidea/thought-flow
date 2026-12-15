@@ -91,6 +91,16 @@ type jsonFormatCapabilityKey struct {
 	endpoint   string
 	model      string
 	credential [sha256.Size]byte
+	mode       string
+}
+
+func (k jsonFormatCapabilityKey) forJSONSchema(strict bool) jsonFormatCapabilityKey {
+	if strict {
+		k.mode = "json_schema_strict"
+	} else {
+		k.mode = "json_schema_open"
+	}
+	return k
 }
 
 type jsonFormatCapability struct {

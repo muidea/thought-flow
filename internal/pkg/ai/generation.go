@@ -140,9 +140,10 @@ func (p *OpenAICompatibleProvider) cacheSessionID(namespace string) string {
 	return "tf-sess-" + hex.EncodeToString(sum[:16])
 }
 
-// WithRequiredJSON requires native json_object support for this operation and
-// its child calls. It bypasses the ordinary conversation capability cache and
-// never retries without text.format. It does not change that cache.
+// WithRequiredJSON requires native structured JSON output (json_schema first with
+// capability fallback to json_object) for this operation and its child calls. It
+// bypasses the ordinary conversation plain-text fallback cache and never omits
+// text.format, nor does it mutate that conversation cache.
 func WithRequiredJSON(ctx context.Context) context.Context {
 	return context.WithValue(ctx, requiredJSONKey{}, true)
 }

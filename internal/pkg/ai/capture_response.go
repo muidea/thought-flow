@@ -37,8 +37,11 @@ func parseCaptureContextResponse(content string) (captureContextJSON, error) {
 	return captureContextJSON{}, firstErr
 }
 
+func stringArraySchema() map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+}
+
 func captureContextWireJSONSchema() jsonSchemaFormat {
-	stringArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return jsonSchemaFormat{
 		Name:   "thoughtflow_capture_context",
 		Strict: false,
@@ -51,7 +54,7 @@ func captureContextWireJSONSchema() jsonSchemaFormat {
 						"type": "object",
 						"properties": map[string]any{
 							"source_message": map[string]any{"type": "string"},
-							"fields":         stringArray,
+							"fields":         stringArraySchema(),
 							"id":             map[string]any{"type": "string"},
 							"kind":           map[string]any{"type": "string"},
 							"status":         map[string]any{"type": "string"},
@@ -67,16 +70,16 @@ func captureContextWireJSONSchema() jsonSchemaFormat {
 				"assistant_reply":           map[string]any{"type": "string"},
 				"topic":                     map[string]any{"type": "string"},
 				"goal":                      map[string]any{"type": "string"},
-				"confirmed_facts":           stringArray,
-				"open_questions":            stringArray,
-				"conflicts":                 stringArray,
+				"confirmed_facts":           stringArraySchema(),
+				"open_questions":            stringArraySchema(),
+				"conflicts":                 stringArraySchema(),
 				"candidate_title":           map[string]any{"type": "string"},
-				"candidate_tags":            stringArray,
+				"candidate_tags":            stringArraySchema(),
 				"candidate_summary":         map[string]any{"type": "string"},
 				"candidate_body":            map[string]any{"type": "string"},
-				"source_links":              stringArray,
-				"related_thought_ids":       stringArray,
-				"suggested_topic_ids":       stringArray,
+				"source_links":              stringArraySchema(),
+				"related_thought_ids":       stringArraySchema(),
+				"suggested_topic_ids":       stringArraySchema(),
 				"archive_intent":            map[string]any{"type": "string"},
 				"archive_strategy":          map[string]any{"type": "string"},
 				"candidate_document_family": map[string]any{"type": "string"},
@@ -86,7 +89,7 @@ func captureContextWireJSONSchema() jsonSchemaFormat {
 				"profile_match_reason":      map[string]any{"type": "string"},
 				"profile_explicit":          map[string]any{"type": "boolean"},
 				"document_parameters":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-				"missing_profile_inputs":    stringArray,
+				"missing_profile_inputs":    stringArraySchema(),
 				"archive_readiness":         map[string]any{"type": "string"},
 			},
 			"required":             []string{"assistant_reply"},

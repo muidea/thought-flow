@@ -9,8 +9,8 @@ import (
 	"thoughtflow/internal/pkg/models"
 )
 
-// The dynamic profile keys and the DTO value shape are one contract. This is
-// prompt guidance for native json_object, not a json_schema capability request.
+// The dynamic profile keys and the DTO value shape are one contract. This
+// schema is embedded in prompt context as DTO reference alongside wire json_schema.
 func documentDraftResponseSchema(profile documentprofile.DocumentProfile) map[string]any {
 	schema := responseSchema(reflect.TypeOf(models.DocumentDraft{}))
 	defs := schema["$defs"].(map[string]any)
@@ -43,9 +43,13 @@ func documentSectionObjectSchema() map[string]any {
 func documentDraftWireJSONSchema(profile documentprofile.DocumentProfile) jsonSchemaFormat {
 	sectionProperties := make(map[string]any, len(profile.Sections))
 	allKeys := make([]string, 0, len(profile.Sections))
+	seen := make(map[string]bool, len(profile.Sections))
 	for _, section := range profile.Sections {
 		sectionProperties[section.Key] = documentSectionObjectSchema()
-		allKeys = append(allKeys, section.Key)
+		if !seen[section.Key] {
+			seen[section.Key] = true
+			allKeys = append(allKeys, section.Key)
+		}
 	}
 	sectionsSchema := map[string]any{
 		"type":       "object",
@@ -85,10 +89,7 @@ func documentDraftWireJSONSchema(profile documentprofile.DocumentProfile) jsonSc
 						"additionalProperties": false,
 					},
 				},
-				"assumptions": map[string]any{
-					"type":  "array",
-					"items": map[string]any{"type": "string"},
-				},
+				"assumptions": stringArraySchema(),
 			},
 			"required":             []string{"title", "summary", "sections", "references", "assumptions"},
 			"additionalProperties": false,

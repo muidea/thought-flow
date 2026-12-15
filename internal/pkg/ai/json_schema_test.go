@@ -73,6 +73,19 @@ func TestDocumentDraftWireJSONSchemaClosedAndOpen(t *testing.T) {
 	if len(captureSchema.Schema["properties"].(map[string]any)) != 26 {
 		t.Fatalf("capture schema properties count = %d want 26", len(captureSchema.Schema["properties"].(map[string]any)))
 	}
+
+	dupProfile := documentprofile.DocumentProfile{
+		Sections: []documentprofile.SectionSpec{
+			{Key: "intro", Required: true},
+			{Key: "intro", Required: true},
+			{Key: "body", Required: true},
+		},
+	}
+	dup := documentDraftWireJSONSchema(dupProfile)
+	dupReq := dup.Schema["properties"].(map[string]any)["sections"].(map[string]any)["required"]
+	if !reflect.DeepEqual(dupReq, []string{"intro", "body"}) {
+		t.Fatalf("duplicate section keys produced non-unique required list: %#v", dupReq)
+	}
 }
 
 func TestOnlyJSONSchemaUnsupportedClassification(t *testing.T) {
@@ -304,21 +317,23 @@ func TestOptionalJSONSchemaFallbackModesAndLogs(t *testing.T) {
 			t.Fatalf("calls schema=%d object=%d plain=%d want 1/0/2", schemaCalls.Load(), objectCalls.Load(), plainCalls.Load())
 		}
 
-		// Subsequent WithRequiredJSON calls still have jsonSchemaCapabilities un-poisoned.
-		schemaState, release, err := jsonSchemaCapabilities.lease(context.Background(), p.jsonFormat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer release()
-		skipSchema, completeSchema, err := schemaState.acquireWith(context.Background(), isJSONSchemaUnsupportedError)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if completeSchema != nil {
-			completeSchema(errors.New("probe aborted without network"))
-		}
-		if skipSchema {
-			t.Fatal("wholesale text.format rejection should not mark jsonSchemaCapabilities unsupported")
+		// Subsequent WithRequiredJSON/open schema calls still have jsonSchemaCapabilities un-poisoned.
+		for _, strict := range []bool{false, true} {
+			schemaState, release, err := jsonSchemaCapabilities.lease(context.Background(), p.jsonFormat.forJSONSchema(strict))
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipSchema, completeSchema, err := schemaState.acquireWith(context.Background(), isJSONSchemaUnsupportedError)
+			release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if completeSchema != nil {
+				completeSchema(errors.New("probe aborted without network"))
+			}
+			if skipSchema {
+				t.Fatalf("wholesale text.format rejection should not mark jsonSchemaCapabilities(strict=%v) unsupported", strict)
+			}
 		}
 	})
 }
@@ -415,4 +430,128 @@ func TestConcurrentJSONSchemaProbeAndCancellation(t *testing.T) {
 	if schemaCalls.Load() != 1 || objectCalls.Load() != 6 {
 		t.Fatalf("concurrent calls schema=%d object=%d want 1/6", schemaCalls.Load(), objectCalls.Load())
 	}
+}
+
+func TestJSONSchemaCapabilityIsolatesStrictAndOpenSchemas(t *testing.T) {
+	profile, err := documentprofile.Parse([]byte(documentformats.BlogPostV2), documentprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validDraft := `{"title":"Title","summary":"Summary","sections":{"lead":{"content":"Lead body."},"body":{"content":"Main body."},"example":{"content":"Example body."},"conclusion":{"content":"Conclusion body."}},"references":[],"assumptions":[]}`
+
+	t.Run("open-rejection-preserves-strict", func(t *testing.T) {
+		var openSchemaCalls, captureObjectCalls, strictSchemaCalls, strictObjectCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Text struct {
+					Format struct {
+						Type   string `json:"type"`
+						Name   string `json:"name"`
+						Strict *bool  `json:"strict"`
+					} `json:"format"`
+				} `json:"text"`
+				Input []struct{ Content string } `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			isCapture := len(req.Input) > 0 && strings.Contains(req.Input[0].Content, "conversational assistant")
+			switch req.Text.Format.Type {
+			case "json_schema":
+				if req.Text.Format.Strict == nil || !*req.Text.Format.Strict {
+					openSchemaCalls.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"code":"conversion_unsupported","feature":"text.format.json_schema"}}`))
+					return
+				}
+				strictSchemaCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(llmfixture.Response(validDraft))
+			case "json_object":
+				if isCapture {
+					captureObjectCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(llmfixture.Response(`{"assistant_reply":"capture ok"}`))
+					return
+				}
+				strictObjectCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(llmfixture.Response(validDraft))
+			default:
+				t.Errorf("unexpected format mode: %q", req.Text.Format.Type)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+
+		p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, ChatModel: "isolate-open-from-strict", Timeout: time.Second}, appconfig.EmbeddingConfig{})
+		for i := 0; i < 2; i++ {
+			res, err := p.BuildCaptureContext(context.Background(), CaptureContextRequest{SessionID: "cap", Content: "内容"})
+			if err != nil || res.AssistantReply != "capture ok" {
+				t.Fatalf("capture call %d failed: %+v %v", i, res, err)
+			}
+		}
+		if openSchemaCalls.Load() != 1 || captureObjectCalls.Load() != 2 {
+			t.Fatalf("open capture calls schema=%d object=%d want 1/2", openSchemaCalls.Load(), captureObjectCalls.Load())
+		}
+
+		draft, err := p.GenerateDocument(WithRequiredJSON(context.Background()), DocumentGenerationRequest{Profile: profile})
+		if err != nil || draft.Title != "Title" {
+			t.Fatalf("GenerateDocument failed after open rejection: %+v %v", draft, err)
+		}
+		if strictSchemaCalls.Load() != 1 || strictObjectCalls.Load() != 0 {
+			t.Fatalf("strict archive downgraded after open rejection: strictSchema=%d strictObject=%d", strictSchemaCalls.Load(), strictObjectCalls.Load())
+		}
+	})
+
+	t.Run("strict-rejection-preserves-open", func(t *testing.T) {
+		var openSchemaCalls, captureObjectCalls, strictSchemaCalls, strictObjectCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Text struct {
+					Format struct {
+						Type   string `json:"type"`
+						Name   string `json:"name"`
+						Strict *bool  `json:"strict"`
+					} `json:"format"`
+				} `json:"text"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Text.Format.Type {
+			case "json_schema":
+				if req.Text.Format.Strict != nil && *req.Text.Format.Strict {
+					strictSchemaCalls.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"code":"invalid_request_error","message":"json_schema strict is not supported"}}`))
+					return
+				}
+				openSchemaCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(llmfixture.Response(`{"assistant_reply":"capture schema ok"}`))
+			case "json_object":
+				strictObjectCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(llmfixture.Response(validDraft))
+			default:
+				captureObjectCalls.Add(1)
+				t.Errorf("unexpected format mode: %q", req.Text.Format.Type)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+
+		p := NewOpenAICompatibleProvider(appconfig.LLMConfig{BaseURL: server.URL, ChatModel: "isolate-strict-from-open", Timeout: time.Second}, appconfig.EmbeddingConfig{})
+		for i := 0; i < 2; i++ {
+			draft, err := p.GenerateDocument(WithRequiredJSON(context.Background()), DocumentGenerationRequest{Profile: profile})
+			if err != nil || draft.Title != "Title" {
+				t.Fatalf("draft call %d failed: %+v %v", i, draft, err)
+			}
+		}
+		if strictSchemaCalls.Load() != 1 || strictObjectCalls.Load() != 2 {
+			t.Fatalf("strict draft calls schema=%d object=%d want 1/2", strictSchemaCalls.Load(), strictObjectCalls.Load())
+		}
+
+		res, err := p.BuildCaptureContext(context.Background(), CaptureContextRequest{SessionID: "cap", Content: "内容"})
+		if err != nil || res.AssistantReply != "capture schema ok" {
+			t.Fatalf("BuildCaptureContext failed after strict rejection: %+v %v", res, err)
+		}
+		if openSchemaCalls.Load() != 1 || captureObjectCalls.Load() != 0 {
+			t.Fatalf("open schema downgraded after strict rejection: openSchema=%d other=%d", openSchemaCalls.Load(), captureObjectCalls.Load())
+		}
+	})
 }

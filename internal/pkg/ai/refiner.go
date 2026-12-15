@@ -969,7 +969,7 @@ func (p *OpenAICompatibleProvider) responseCompletionMessagesJSONSchema(ctx cont
 	defer cancel()
 	scope, _ := ctx.Value(generationScopeKey{}).(string)
 	if required, _ := ctx.Value(requiredJSONKey{}).(bool); required {
-		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat)
+		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat.forJSONSchema(schema.Strict))
 		if err != nil {
 			return "", false, err
 		}
@@ -1007,7 +1007,7 @@ func (p *OpenAICompatibleProvider) responseCompletionMessagesJSONSchema(ctx cont
 	}
 	if !skipFormat {
 		// Always lease formatState -> schemaState and release schemaState before formatState settles.
-		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat)
+		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat.forJSONSchema(schema.Strict))
 		if err != nil {
 			completeFormat(err)
 			return "", false, err
@@ -1421,7 +1421,7 @@ func (p *OpenAICompatibleProvider) Weave(ctx context.Context, req models.TopicWe
 	}
 	section := localThoughtSection(req, "")
 	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
-		"You are a careful Markdown editor for ThoughtFlow topic documents. Return strict JSON only with field document string. Preserve YAML front matter, existing content, and source links. Insert or merge the new thought into the most appropriate existing outline section. Never remove the required source link.",
+		"You are a careful Markdown editor for ThoughtFlow topic documents. Return strict JSON only with field document string. Preserve YAML front matter, existing content, and source links. Insert or merge the new thought into the most appropriate existing outline section. Never remove the required source link.\n\n"+jsonObjectInstructions,
 		"Topic name: "+req.Topic.Name+
 			"\nTopic description: "+req.Topic.Description+
 			"\nRequired source link substring: "+req.SourceLink+
@@ -1457,7 +1457,7 @@ func (p *OpenAICompatibleProvider) Synthesize(ctx context.Context, req Synthesis
 	goal := firstNonEmpty(req.Goal, "Synthesize selected thoughts")
 	format := firstNonEmpty(req.Format, "summary")
 	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
-		"You synthesize ThoughtFlow notes into Markdown. Return strict JSON only with field content string. Preserve every provided source link in a Sources section. Do not invent sources.",
+		"You synthesize ThoughtFlow notes into Markdown. Return strict JSON only with field content string. Preserve every provided source link in a Sources section. Do not invent sources.\n\n"+jsonObjectInstructions,
 		"Goal: "+goal+
 			"\nFormat: "+format+
 			"\nRequired source links:\n"+strings.Join(req.SourceLinks, "\n")+
@@ -1702,7 +1702,6 @@ type refineJSON struct {
 }
 
 func refineWireJSONSchema() jsonSchemaFormat {
-	stringArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return jsonSchemaFormat{
 		Name:   "thoughtflow_refinement",
 		Strict: true,
@@ -1711,8 +1710,8 @@ func refineWireJSONSchema() jsonSchemaFormat {
 			"properties": map[string]any{
 				"title":      map[string]any{"type": "string"},
 				"summary":    map[string]any{"type": "string"},
-				"key_points": stringArray,
-				"tags":       stringArray,
+				"key_points": stringArraySchema(),
+				"tags":       stringArraySchema(),
 			},
 			"required":             []string{"title", "summary", "key_points", "tags"},
 			"additionalProperties": false,
