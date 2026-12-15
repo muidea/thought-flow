@@ -902,6 +902,12 @@ func NewOpenAICompatibleEmbeddingProvider(cfg appconfig.EmbeddingConfig) *OpenAI
 
 // responseCompletion runs a non-streaming Responses request with explicit
 // system/user input. All generation shares executeGeneration's no-replay policy.
+type jsonSchemaFormat struct {
+	Name   string
+	Schema map[string]any
+	Strict bool
+}
+
 func (p *OpenAICompatibleProvider) responseCompletion(ctx context.Context, systemPrompt string, userPrompt string, temperature float64) (string, error) {
 	return p.responseCompletionWithFormat(ctx, systemPrompt, userPrompt, temperature, false)
 }
@@ -910,33 +916,12 @@ func (p *OpenAICompatibleProvider) responseCompletionJSON(ctx context.Context, s
 	return p.responseCompletionMessagesJSON(ctx, systemPrompt, []string{userPrompt}, temperature)
 }
 
-func (p *OpenAICompatibleProvider) responseCompletionMessagesJSON(ctx context.Context, systemPrompt string, userMessages []string, temperature float64) (string, bool, error) {
-	ctx, cancel := generationContext(ctx, p.requestTimeout)
-	defer cancel()
-	if required, _ := ctx.Value(requiredJSONKey{}).(bool); required {
-		content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, true)
-		return unwrapJSONResponse(content), false, err
-	}
-	state, release, err := jsonFormatCapabilities.lease(ctx, p.jsonFormat)
-	if err != nil {
-		return "", false, err
-	}
-	defer release()
-	skipFormat, complete, err := state.acquire(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	if !skipFormat {
-		content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, true)
-		complete(err)
-		var failure ProviderError
-		if err == nil || !errors.As(err, &failure) || !failure.onlyResponseFormatUnsupported() {
-			return unwrapJSONResponse(content), false, err
-		}
-		scope, _ := ctx.Value(generationScopeKey{}).(string)
-		slog.Warn("JSON response format unsupported; remembering automatic fallback", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
-	}
-	content, err := p.responseCompletionMessagesWithFormat(ctx, systemPrompt, userMessages, temperature, false)
+func (p *OpenAICompatibleProvider) responseCompletionJSONSchema(ctx context.Context, systemPrompt string, userPrompt string, temperature float64, schema jsonSchemaFormat) (string, bool, error) {
+	return p.responseCompletionMessagesJSONSchema(ctx, systemPrompt, []string{userPrompt}, temperature, schema)
+}
+
+func (p *OpenAICompatibleProvider) plainTextJSONFallback(ctx context.Context, systemPrompt string, userMessages []string, temperature float64) (string, bool, error) {
+	content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, false)
 	if err != nil && ctxError(err) == nil {
 		var failure ProviderError
 		if errors.As(err, &failure) {
@@ -950,11 +935,134 @@ func (p *OpenAICompatibleProvider) responseCompletionMessagesJSON(ctx context.Co
 	return unwrapJSONResponse(content), true, err
 }
 
+func (p *OpenAICompatibleProvider) responseCompletionMessagesJSON(ctx context.Context, systemPrompt string, userMessages []string, temperature float64) (string, bool, error) {
+	ctx, cancel := generationContext(ctx, p.requestTimeout)
+	defer cancel()
+	if required, _ := ctx.Value(requiredJSONKey{}).(bool); required {
+		content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, true)
+		return unwrapJSONResponse(content), false, err
+	}
+	state, release, err := jsonFormatCapabilities.lease(ctx, p.jsonFormat)
+	if err != nil {
+		return "", false, err
+	}
+	defer release()
+	skipFormat, complete, err := state.acquire(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	if !skipFormat {
+		content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, true)
+		complete(err)
+		var failure ProviderError
+		if err == nil || !errors.As(err, &failure) || !failure.onlyResponseFormatUnsupported() {
+			return unwrapJSONResponse(content), false, err
+		}
+		scope, _ := ctx.Value(generationScopeKey{}).(string)
+		slog.Warn("JSON response format unsupported; remembering automatic fallback", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
+	}
+	return p.plainTextJSONFallback(ctx, systemPrompt, userMessages, temperature)
+}
+
+func (p *OpenAICompatibleProvider) responseCompletionMessagesJSONSchema(ctx context.Context, systemPrompt string, userMessages []string, temperature float64, schema jsonSchemaFormat) (string, bool, error) {
+	ctx, cancel := generationContext(ctx, p.requestTimeout)
+	defer cancel()
+	scope, _ := ctx.Value(generationScopeKey{}).(string)
+	if required, _ := ctx.Value(requiredJSONKey{}).(bool); required {
+		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat)
+		if err != nil {
+			return "", false, err
+		}
+		skipSchema, completeSchema, err := schemaState.acquireWith(ctx, isJSONSchemaUnsupportedError)
+		if err != nil {
+			releaseSchema()
+			return "", false, err
+		}
+		if !skipSchema {
+			content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, &schema, false)
+			completeSchema(err)
+			releaseSchema()
+			if err == nil {
+				return unwrapJSONResponse(content), false, nil
+			}
+			var failure ProviderError
+			if !errors.As(err, &failure) || !failure.onlyJSONSchemaUnsupported() {
+				return unwrapJSONResponse(content), false, err
+			}
+			slog.Warn("JSON schema response format unsupported; falling back to json_object", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", true)
+		} else {
+			releaseSchema()
+		}
+		content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, true)
+		return unwrapJSONResponse(content), false, err
+	}
+	formatState, releaseFormat, err := jsonFormatCapabilities.lease(ctx, p.jsonFormat)
+	if err != nil {
+		return "", false, err
+	}
+	defer releaseFormat()
+	skipFormat, completeFormat, err := formatState.acquire(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	if !skipFormat {
+		// Always lease formatState -> schemaState and release schemaState before formatState settles.
+		schemaState, releaseSchema, err := jsonSchemaCapabilities.lease(ctx, p.jsonFormat)
+		if err != nil {
+			completeFormat(err)
+			return "", false, err
+		}
+		skipSchema, completeSchema, err := schemaState.acquireWith(ctx, isJSONSchemaUnsupportedError)
+		if err != nil {
+			releaseSchema()
+			completeFormat(err)
+			return "", false, err
+		}
+		tryObject := true
+		if !skipSchema {
+			content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, &schema, false)
+			completeSchema(err)
+			releaseSchema()
+			if err == nil {
+				completeFormat(nil)
+				return unwrapJSONResponse(content), false, nil
+			}
+			var failure ProviderError
+			if errors.As(err, &failure) && failure.onlyJSONSchemaUnsupported() {
+				slog.Warn("JSON schema response format unsupported; falling back to json_object", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
+			} else {
+				completeFormat(err)
+				if !errors.As(err, &failure) || !failure.onlyResponseFormatUnsupported() {
+					return unwrapJSONResponse(content), false, err
+				}
+				slog.Warn("JSON response format unsupported; remembering automatic fallback", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
+				tryObject = false
+			}
+		} else {
+			releaseSchema()
+		}
+		if tryObject {
+			content, err := p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, true)
+			completeFormat(err)
+			var failure ProviderError
+			if err == nil || !errors.As(err, &failure) || !failure.onlyResponseFormatUnsupported() {
+				return unwrapJSONResponse(content), false, err
+			}
+			slog.Warn("JSON response format unsupported; remembering automatic fallback", "model", p.chatModel, "scope_id", scope, "request_id", failure.RequestID, "json_required", false)
+		}
+	}
+	return p.plainTextJSONFallback(ctx, systemPrompt, userMessages, temperature)
+}
+
 func (p *OpenAICompatibleProvider) responseCompletionWithFormat(ctx context.Context, systemPrompt string, userPrompt string, temperature float64, jsonMode bool, opts ...option.RequestOption) (string, error) {
-	return p.responseCompletionMessagesWithFormat(ctx, systemPrompt, []string{userPrompt}, temperature, jsonMode, opts...)
+	return p.responseCompletionMessagesWithSchema(ctx, systemPrompt, []string{userPrompt}, temperature, nil, jsonMode, opts...)
 }
 
 func (p *OpenAICompatibleProvider) responseCompletionMessagesWithFormat(ctx context.Context, systemPrompt string, userMessages []string, temperature float64, jsonMode bool, opts ...option.RequestOption) (string, error) {
+	return p.responseCompletionMessagesWithSchema(ctx, systemPrompt, userMessages, temperature, nil, jsonMode, opts...)
+}
+
+func (p *OpenAICompatibleProvider) responseCompletionMessagesWithSchema(ctx context.Context, systemPrompt string, userMessages []string, temperature float64, schema *jsonSchemaFormat, jsonMode bool, opts ...option.RequestOption) (string, error) {
 	items := make(responses.ResponseInputParam, 0, 1+len(userMessages))
 	items = append(items, responses.ResponseInputItemParamOfMessage(systemPrompt, responses.EasyInputMessageRoleSystem))
 	for i, msg := range userMessages {
@@ -969,7 +1077,16 @@ func (p *OpenAICompatibleProvider) responseCompletionMessagesWithFormat(ctx cont
 		Store:       openai.Bool(false),
 		Temperature: openai.Float(temperature),
 	}
-	if jsonMode {
+	if schema != nil {
+		cfg := responses.ResponseFormatTextJSONSchemaConfigParam{
+			Name:   schema.Name,
+			Schema: schema.Schema,
+		}
+		if schema.Strict {
+			cfg.Strict = openai.Bool(true)
+		}
+		params.Text.Format = responses.ResponseFormatTextConfigUnionParam{OfJSONSchema: &cfg}
+	} else if jsonMode {
 		format := shared.NewResponseFormatJSONObjectParam()
 		params.Text.Format = responses.ResponseFormatTextConfigUnionParam{OfJSONObject: &format}
 	}
@@ -1046,12 +1163,13 @@ func (p *OpenAICompatibleProvider) Refine(ctx context.Context, req RefineRequest
 	if text == "" {
 		return models.ThoughtRefinement{}, errors.New("refine text is empty")
 	}
-	content, usedFallback, err := p.responseCompletionJSON(ctx,
+	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
 		refinementSystemPrompt(),
 		"Refine this note without changing the original content.\n\nTitle: "+
 			firstNonEmpty(req.Thought.UserTitle, req.Thought.ExtractedTitle, req.Thought.ID)+
 			"\n\nContent:\n"+text,
 		0.2,
+		refineWireJSONSchema(),
 	)
 	if err != nil {
 		return models.ThoughtRefinement{}, err
@@ -1093,7 +1211,7 @@ func (p *OpenAICompatibleProvider) BuildCaptureContext(ctx context.Context, req 
 	if err != nil {
 		return CaptureContextResult{}, err
 	}
-	content, usedFallback, err := p.responseCompletionJSON(ctx,
+	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
 		systemPrompt,
 		"Session ID: "+req.SessionID+
 			"\n\nMaterial organization time (not a claim of current source verification): "+time.Now().UTC().Format(time.RFC3339)+
@@ -1106,6 +1224,7 @@ func (p *OpenAICompatibleProvider) BuildCaptureContext(ctx context.Context, req 
 			"\n\nAccumulated user content:\n"+text+
 			"\n\nReturn the capture response JSON now. Include a non-empty assistant_reply string answering the latest user turn; candidate_summary and candidate_body are separate archive fields.",
 		0.2,
+		captureContextWireJSONSchema(),
 	)
 	if err != nil {
 		return CaptureContextResult{}, err
@@ -1200,6 +1319,7 @@ func (p *OpenAICompatibleProvider) GenerateDocument(ctx context.Context, req Doc
 	var content string
 	var usedFallback bool
 	var err error
+	wireSchema := documentDraftWireJSONSchema(req.Profile)
 	if strings.TrimSpace(req.SharedPrefix) != "" {
 		sharedMsg := "Shared frozen source JSON:\n" + req.SharedPrefix
 		taskMsg := "Profile JSON:\n" + profileJSON + "\n\nParameters JSON:\n" + mustJSON(req.Parameters) +
@@ -1207,14 +1327,14 @@ func (p *OpenAICompatibleProvider) GenerateDocument(ctx context.Context, req Doc
 			"\n\nPrevious draft JSON:\n" + mustJSON(req.PreviousDraft) +
 			"\n\nValidation issues to repair JSON:\n" + mustJSON(req.RepairIssues) +
 			shapeHint
-		content, usedFallback, err = p.responseCompletionMessagesJSON(ctx, system+"\n\n"+jsonObjectInstructions, []string{sharedMsg, taskMsg}, 0.2)
+		content, usedFallback, err = p.responseCompletionMessagesJSONSchema(ctx, system+"\n\n"+jsonObjectInstructions, []string{sharedMsg, taskMsg}, 0.2, wireSchema)
 	} else {
 		user := "Profile JSON:\n" + profileJSON + "\n\nParameters JSON:\n" + mustJSON(req.Parameters) +
 			"\n\nSource context JSON:\n" + mustJSON(req.Context) +
 			"\n\nPrevious draft JSON:\n" + mustJSON(req.PreviousDraft) +
 			"\n\nValidation issues to repair JSON:\n" + mustJSON(req.RepairIssues) +
 			shapeHint
-		content, usedFallback, err = p.responseCompletionJSON(ctx, system+"\n\n"+jsonObjectInstructions, user, 0.2)
+		content, usedFallback, err = p.responseCompletionJSONSchema(ctx, system+"\n\n"+jsonObjectInstructions, user, 0.2, wireSchema)
 	}
 	if err != nil {
 		return models.DocumentDraft{}, err
@@ -1300,7 +1420,7 @@ func (p *OpenAICompatibleProvider) Weave(ctx context.Context, req models.TopicWe
 		req.CurrentDocument = localInitialTopicDocument(req.Topic)
 	}
 	section := localThoughtSection(req, "")
-	content, usedFallback, err := p.responseCompletionJSON(ctx,
+	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
 		"You are a careful Markdown editor for ThoughtFlow topic documents. Return strict JSON only with field document string. Preserve YAML front matter, existing content, and source links. Insert or merge the new thought into the most appropriate existing outline section. Never remove the required source link.",
 		"Topic name: "+req.Topic.Name+
 			"\nTopic description: "+req.Topic.Description+
@@ -1309,6 +1429,7 @@ func (p *OpenAICompatibleProvider) Weave(ctx context.Context, req models.TopicWe
 			"\n\nCurrent topic Markdown:\n"+req.CurrentDocument+
 			"\n\nNew thought section to weave:\n"+section,
 		0.2,
+		topicWeaveWireJSONSchema(),
 	)
 	if err != nil {
 		return models.TopicWeaveResult{}, err
@@ -1335,13 +1456,14 @@ func (p *OpenAICompatibleProvider) Synthesize(ctx context.Context, req Synthesis
 	}
 	goal := firstNonEmpty(req.Goal, "Synthesize selected thoughts")
 	format := firstNonEmpty(req.Format, "summary")
-	content, usedFallback, err := p.responseCompletionJSON(ctx,
+	content, usedFallback, err := p.responseCompletionJSONSchema(ctx,
 		"You synthesize ThoughtFlow notes into Markdown. Return strict JSON only with field content string. Preserve every provided source link in a Sources section. Do not invent sources.",
 		"Goal: "+goal+
 			"\nFormat: "+format+
 			"\nRequired source links:\n"+strings.Join(req.SourceLinks, "\n")+
 			"\n\nInput notes:\n"+renderSynthesisInputs(req.Snapshots),
 		0.2,
+		synthesisWireJSONSchema(),
 	)
 	if err != nil {
 		return models.SynthesisDraft{}, err
@@ -1579,12 +1701,61 @@ type refineJSON struct {
 	Title     string   `json:"title"`
 }
 
+func refineWireJSONSchema() jsonSchemaFormat {
+	stringArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	return jsonSchemaFormat{
+		Name:   "thoughtflow_refinement",
+		Strict: true,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title":      map[string]any{"type": "string"},
+				"summary":    map[string]any{"type": "string"},
+				"key_points": stringArray,
+				"tags":       stringArray,
+			},
+			"required":             []string{"title", "summary", "key_points", "tags"},
+			"additionalProperties": false,
+		},
+	}
+}
+
 type topicWeaveJSON struct {
 	Document string `json:"document"`
 }
 
+func topicWeaveWireJSONSchema() jsonSchemaFormat {
+	return jsonSchemaFormat{
+		Name:   "thoughtflow_topic_weave",
+		Strict: true,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"document": map[string]any{"type": "string"},
+			},
+			"required":             []string{"document"},
+			"additionalProperties": false,
+		},
+	}
+}
+
 type synthesisJSON struct {
 	Content string `json:"content"`
+}
+
+func synthesisWireJSONSchema() jsonSchemaFormat {
+	return jsonSchemaFormat{
+		Name:   "thoughtflow_synthesis",
+		Strict: true,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"content": map[string]any{"type": "string"},
+			},
+			"required":             []string{"content"},
+			"additionalProperties": false,
+		},
+	}
 }
 
 type captureContextJSON struct {

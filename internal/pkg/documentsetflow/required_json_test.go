@@ -57,11 +57,21 @@ func testSetRequiredJSONWithWire(t *testing.T, wire string) {
 			_, _ = w.Write([]byte(`{"object":"response","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"assistant_reply\":\"answer\"}"}]}]}`))
 			return
 		}
-		if string(req.ResponseFormat) != `{"format":{"type":"json_object"}}` {
-			t.Error("archive inherited the conversation fallback decision")
-		}
 		var result any
 		system, input := req.Messages[0].Content, req.Messages[len(req.Messages)-1].Content
+		if strings.HasPrefix(system, "Generate structured") {
+			var tf struct {
+				Format struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"format"`
+			}
+			if err := json.Unmarshal(req.ResponseFormat, &tf); err != nil || tf.Format.Type != "json_schema" || tf.Format.Name != "thoughtflow_document_draft" {
+				t.Error("generation archive inherited the conversation fallback decision", string(req.ResponseFormat), err)
+			}
+		} else if string(req.ResponseFormat) != `{"format":{"type":"json_object"}}` {
+			t.Error("archive inherited the conversation fallback decision", string(req.ResponseFormat))
+		}
 		switch {
 		case strings.HasPrefix(system, "Plan a coordinated"):
 			plans.Add(1)

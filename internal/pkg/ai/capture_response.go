@@ -36,3 +36,61 @@ func parseCaptureContextResponse(content string) (captureContextJSON, error) {
 	}
 	return captureContextJSON{}, firstErr
 }
+
+func captureContextWireJSONSchema() jsonSchemaFormat {
+	stringArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	return jsonSchemaFormat{
+		Name:   "thoughtflow_capture_context",
+		Strict: false,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"issues": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"source_message": map[string]any{"type": "string"},
+							"fields":         stringArray,
+							"id":             map[string]any{"type": "string"},
+							"kind":           map[string]any{"type": "string"},
+							"status":         map[string]any{"type": "string"},
+							"blocking":       map[string]any{"type": "boolean"},
+							"message":        map[string]any{"type": "string"},
+							"resolution":     map[string]any{"type": "string"},
+						},
+						"required":             []string{"kind", "message"},
+						"additionalProperties": false,
+					},
+				},
+				"profile_contract_hash":     map[string]any{"type": "string"},
+				"assistant_reply":           map[string]any{"type": "string"},
+				"topic":                     map[string]any{"type": "string"},
+				"goal":                      map[string]any{"type": "string"},
+				"confirmed_facts":           stringArray,
+				"open_questions":            stringArray,
+				"conflicts":                 stringArray,
+				"candidate_title":           map[string]any{"type": "string"},
+				"candidate_tags":            stringArray,
+				"candidate_summary":         map[string]any{"type": "string"},
+				"candidate_body":            map[string]any{"type": "string"},
+				"source_links":              stringArray,
+				"related_thought_ids":       stringArray,
+				"suggested_topic_ids":       stringArray,
+				"archive_intent":            map[string]any{"type": "string"},
+				"archive_strategy":          map[string]any{"type": "string"},
+				"candidate_document_family": map[string]any{"type": "string"},
+				"candidate_profile_id":      map[string]any{"type": "string"},
+				"candidate_profile_version": map[string]any{"type": "integer"},
+				"profile_confidence":        map[string]any{"type": "integer"},
+				"profile_match_reason":      map[string]any{"type": "string"},
+				"profile_explicit":          map[string]any{"type": "boolean"},
+				"document_parameters":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"missing_profile_inputs":    stringArray,
+				"archive_readiness":         map[string]any{"type": "string"},
+			},
+			"required":             []string{"assistant_reply"},
+			"additionalProperties": false,
+		},
+	}
+}

@@ -11,7 +11,7 @@ You can explain, research from available knowledge, compare, reason and develop 
 
 ## OUTPUT FORMAT
 
-Return STRICT, VALID JSON ONLY. Do not use Markdown fences. Do not add fields outside this structure:
+Return STRICT, VALID JSON ONLY. Do not use Markdown fences. Escape every ASCII double quote inside JSON string values as `\"` and every backslash as `\\`, and prefer Chinese typographic quotes (`“...”` or `「...」`) instead of unescaped ASCII double quotes inside Chinese prose. Do not add fields outside this structure:
 
 {
   "assistant_reply": "string",

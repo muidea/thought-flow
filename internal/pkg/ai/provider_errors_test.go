@@ -43,7 +43,7 @@ func TestJSONRequestsDoNotDowngradeOrRetryParameterErrors(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					t.Error(err)
 				}
-				if request.ResponseFormat.Format.Type != "json_object" {
+				if request.ResponseFormat.Format.Type != "json_schema" {
 					t.Error("JSON request silently lost text.format")
 				}
 				w.Header().Set("Content-Type", "application/json")

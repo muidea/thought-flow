@@ -37,8 +37,18 @@ func TestRequiredJSONBypassesFallbackCacheWithoutChangingConversationPolicy(t *t
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-ID", "required-json-test")
 		if format, exists := request["text"]; exists {
-			formatted.Add(1)
-			if string(format) != `{"format":{"type":"json_object"}}` {
+			count := formatted.Add(1)
+			if count == 1 {
+				var tf struct {
+					Format struct {
+						Type string `json:"type"`
+						Name string `json:"name"`
+					} `json:"format"`
+				}
+				if err := json.Unmarshal(format, &tf); err != nil || tf.Format.Type != "json_schema" || tf.Format.Name != "thoughtflow_capture_context" {
+					t.Error("incorrect capture response_format", string(format), err)
+				}
+			} else if string(format) != `{"format":{"type":"json_object"}}` {
 				t.Error("incorrect response_format", string(format))
 			}
 			if !supported.Load() {
@@ -129,26 +139,27 @@ func TestRequiredJSONArchiveOperationsRetainValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name string
-		call func(context.Context, *OpenAICompatibleProvider) error
+		name     string
+		wantType string
+		call     func(context.Context, *OpenAICompatibleProvider) error
 	}{
-		{"plan", func(ctx context.Context, p *OpenAICompatibleProvider) error {
+		{"plan", "json_object", func(ctx context.Context, p *OpenAICompatibleProvider) error {
 			_, err := p.PlanDocumentSet(ctx, ds.CaptureSnapshot{}, ds.Profile{}, nil)
 			return err
 		}},
-		{"generate", func(ctx context.Context, p *OpenAICompatibleProvider) error {
+		{"generate", "json_schema", func(ctx context.Context, p *OpenAICompatibleProvider) error {
 			_, err := p.GenerateDocument(ctx, DocumentGenerationRequest{Profile: profile})
 			return err
 		}},
-		{"joint-review", func(ctx context.Context, p *OpenAICompatibleProvider) error {
+		{"joint-review", "json_object", func(ctx context.Context, p *OpenAICompatibleProvider) error {
 			_, _, err := p.ReviewDocumentSet(ctx, nil, nil, ds.SharedDesign{}, ds.CaptureSnapshot{})
 			return err
 		}},
-		{"review", func(ctx context.Context, p *OpenAICompatibleProvider) error {
+		{"review", "json_schema", func(ctx context.Context, p *OpenAICompatibleProvider) error {
 			_, _, err := p.ReviewDocument(ctx, documentstore.RevisionData{})
 			return err
 		}},
-		{"repair", func(ctx context.Context, p *OpenAICompatibleProvider) error {
+		{"repair", "json_schema", func(ctx context.Context, p *OpenAICompatibleProvider) error {
 			_, err := p.RepairDocument(ctx, documentstore.RevisionData{Profile: profile.Snapshot}, nil, nil)
 			return err
 		}},
@@ -160,8 +171,13 @@ func TestRequiredJSONArchiveOperationsRetainValidation(t *testing.T) {
 					calls.Add(1)
 					var request map[string]json.RawMessage
 					_ = json.NewDecoder(r.Body).Decode(&request)
-					if string(request["text"]) != `{"format":{"type":"json_object"}}` {
-						t.Error("archive request omitted json_object")
+					var tf struct {
+						Format struct {
+							Type string `json:"type"`
+						} `json:"format"`
+					}
+					if err := json.Unmarshal(request["text"], &tf); err != nil || tf.Format.Type != tc.wantType {
+						t.Errorf("archive request text.format=%q want type %q (%v)", string(request["text"]), tc.wantType, err)
 					}
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(llmfixture.Response(content))

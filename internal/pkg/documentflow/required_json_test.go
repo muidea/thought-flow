@@ -20,8 +20,13 @@ func TestDocumentReviewAndRepairRequireJSONWithoutFallback(t *testing.T) {
 		calls.Add(1)
 		var request map[string]json.RawMessage
 		_ = json.NewDecoder(r.Body).Decode(&request)
-		if string(request["text"]) != `{"format":{"type":"json_object"}}` {
-			t.Error("document review/repair omitted json_object")
+		var tf struct {
+			Format struct {
+				Type string `json:"type"`
+			} `json:"format"`
+		}
+		if err := json.Unmarshal(request["text"], &tf); err != nil || tf.Format.Type != "json_schema" {
+			t.Error("document review/repair omitted json_schema", string(request["text"]), err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)

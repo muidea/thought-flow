@@ -419,8 +419,8 @@ func TestOpenAICompatibleProviderBuildCaptureContextUsesPromptFile(t *testing.T)
 	if strings.Contains(requestBody, "You maintain ThoughtFlow capture session context") {
 		t.Fatalf("request body should not contain default prompt when a prompt file is configured:\n%s", requestBody)
 	}
-	if !strings.Contains(requestBody, `"text":{"format":{"type":"json_object"}}`) {
-		t.Fatalf("request body should request JSON object mode:\n%s", requestBody)
+	if !strings.Contains(requestBody, `"type":"json_schema"`) || !strings.Contains(requestBody, `"name":"thoughtflow_capture_context"`) {
+		t.Fatalf("request body should request json_schema mode:\n%s", requestBody)
 	}
 }
 

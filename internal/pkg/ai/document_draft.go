@@ -29,6 +29,73 @@ func documentDraftResponseSchema(profile documentprofile.DocumentProfile) map[st
 	return schema
 }
 
+func documentSectionObjectSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"content": map[string]any{"type": "string"},
+		},
+		"required":             []string{"content"},
+		"additionalProperties": false,
+	}
+}
+
+func documentDraftWireJSONSchema(profile documentprofile.DocumentProfile) jsonSchemaFormat {
+	sectionProperties := make(map[string]any, len(profile.Sections))
+	allKeys := make([]string, 0, len(profile.Sections))
+	for _, section := range profile.Sections {
+		sectionProperties[section.Key] = documentSectionObjectSchema()
+		allKeys = append(allKeys, section.Key)
+	}
+	sectionsSchema := map[string]any{
+		"type":       "object",
+		"properties": sectionProperties,
+	}
+	strict := !profile.Validation.AllowUnknownSections
+	if strict {
+		sectionsSchema["required"] = allKeys
+		sectionsSchema["additionalProperties"] = false
+	} else {
+		required := profile.RequiredSectionKeys()
+		if required == nil {
+			required = []string{}
+		}
+		sectionsSchema["required"] = required
+		sectionsSchema["additionalProperties"] = documentSectionObjectSchema()
+	}
+	return jsonSchemaFormat{
+		Name:   "thoughtflow_document_draft",
+		Strict: strict,
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title":    map[string]any{"type": "string"},
+				"summary":  map[string]any{"type": "string"},
+				"sections": sectionsSchema,
+				"references": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"id":          map[string]any{"type": "string"},
+							"source_link": map[string]any{"type": "string"},
+							"title":       map[string]any{"type": "string"},
+						},
+						"required":             []string{"id", "source_link", "title"},
+						"additionalProperties": false,
+					},
+				},
+				"assumptions": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
+			},
+			"required":             []string{"title", "summary", "sections", "references", "assumptions"},
+			"additionalProperties": false,
+		},
+	}
+}
+
 type documentDraftSectionsError struct{}
 
 func (documentDraftSectionsError) Error() string {

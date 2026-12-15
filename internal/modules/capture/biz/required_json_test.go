@@ -25,8 +25,14 @@ func TestPrepareArchiveRequiresJSONWithoutRetryOrLocalFallback(t *testing.T) {
 			calls.Add(1)
 			var request map[string]json.RawMessage
 			_ = json.NewDecoder(r.Body).Decode(&request)
-			if string(request["text"]) != `{"format":{"type":"json_object"}}` {
-				t.Error("archive generator omitted json_object")
+			var tf struct {
+				Format struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"format"`
+			}
+			if err := json.Unmarshal(request["text"], &tf); err != nil || tf.Format.Type != "json_schema" || tf.Format.Name != "thoughtflow_document_draft" {
+				t.Error("archive generator omitted json_schema", string(request["text"]), err)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if unsupported {

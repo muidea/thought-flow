@@ -3,7 +3,6 @@ package ai
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +14,10 @@ import (
 // endpoint, credential and model. Keep this process-local so restarting probes
 // again after an upstream capability change. Never store or log a raw API key.
 var jsonFormatCapabilities = newJSONCapabilityCache(256)
+
+// jsonSchemaCapabilities caches per-endpoint json_schema support independently
+// from jsonFormatCapabilities so unsupported json_schema never disables json_object.
+var jsonSchemaCapabilities = newJSONCapabilityCache(256)
 
 // Providers retain only their key. Each operation leases the canonical state,
 // so evicting an idle entry cannot split active providers into independent probes.
@@ -106,6 +109,10 @@ func jsonFormatKey(cfg appconfig.LLMConfig, model string) jsonFormatCapabilityKe
 // run concurrently. The probe owner must call complete before starting fallback
 // so waiters can proceed without waiting for its generated content.
 func (c *jsonFormatCapability) acquire(ctx context.Context) (skipFormat bool, complete func(error), err error) {
+	return c.acquireWith(ctx, isResponseFormatUnsupportedError)
+}
+
+func (c *jsonFormatCapability) acquireWith(ctx context.Context, isUnsupported func(error) bool) (skipFormat bool, complete func(error), err error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, nil, err
@@ -133,8 +140,7 @@ func (c *jsonFormatCapability) acquire(ctx context.Context) (skipFormat bool, co
 		return false, func(err error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			var failure ProviderError
-			if errors.As(err, &failure) && failure.onlyResponseFormatUnsupported() {
+			if isUnsupported != nil && isUnsupported(err) {
 				c.known = true
 				c.unsupported = true
 			} else if err == nil {

@@ -169,6 +169,21 @@ func safeDiagnostic(value string) string {
 	return value
 }
 
+func hasJSONFormat(format responses.ResponseFormatTextConfigUnionParam) bool {
+	return format.OfJSONObject != nil || format.OfJSONSchema != nil
+}
+
+func jsonFormatMode(format responses.ResponseFormatTextConfigUnionParam) string {
+	switch {
+	case format.OfJSONSchema != nil:
+		return "json_schema"
+	case format.OfJSONObject != nil:
+		return "json_object"
+	default:
+		return "text"
+	}
+}
+
 func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params responses.ResponseNewParams, opts ...option.RequestOption) (string, error) {
 	startedAt := time.Now()
 	ctx, cancel := generationContext(ctx, p.requestTimeout)
@@ -181,7 +196,7 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 	cacheNamespace, _ := ctx.Value(cacheSessionKey{}).(string)
 	cacheSessionID := p.cacheSessionID(cacheNamespace)
 	if err := ctx.Err(); err != nil {
-		attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", params.Text.Format.OfJSONObject != nil, "json_required", requiredJSON}
+		attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", hasJSONFormat(params.Text.Format), "json_format_mode", jsonFormatMode(params.Text.Format), "json_required", requiredJSON}
 		if cacheSessionID != "" {
 			attrs = append(attrs, "cache_session_id", cacheSessionID)
 		}
@@ -208,7 +223,7 @@ func (p *OpenAICompatibleProvider) executeGeneration(ctx context.Context, params
 			requestID = upstreamID
 		}
 	}
-	attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", params.Text.Format.OfJSONObject != nil, "json_required", requiredJSON}
+	attrs := []any{"model", p.chatModel, "scope_id", scope, "request_id", requestID, "endpoint", "/v1/responses", "json_format", hasJSONFormat(params.Text.Format), "json_format_mode", jsonFormatMode(params.Text.Format), "json_required", requiredJSON}
 	if cacheSessionID != "" {
 		attrs = append(attrs, "cache_session_id", cacheSessionID)
 	}

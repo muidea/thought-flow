@@ -52,8 +52,18 @@ func TestDocumentGenerationUsesExactProfileSchemaAndWholeResponse(t *testing.T) 
 					w.WriteHeader(400)
 					return
 				}
-				if string(request.Text) != `{"format":{"type":"json_object"}}` {
-					t.Error("native json_object requirement changed")
+				var textFmt struct {
+					Format struct {
+						Type   string         `json:"type"`
+						Name   string         `json:"name"`
+						Strict bool           `json:"strict"`
+						Schema map[string]any `json:"schema"`
+					} `json:"format"`
+				}
+				if err := json.Unmarshal(request.Text, &textFmt); err != nil || textFmt.Format.Type != "json_schema" || textFmt.Format.Name != "thoughtflow_document_draft" || !textFmt.Format.Strict {
+					t.Error("native json_schema requirement changed", string(request.Text), err)
+				} else if sectionsProps, _ := textFmt.Format.Schema["properties"].(map[string]any)["sections"].(map[string]any)["properties"].(map[string]any); len(sectionsProps) != len(profile.Sections) {
+					t.Error("wire json_schema sections differ from profile", len(sectionsProps), len(profile.Sections))
 				}
 				input := strings.SplitN(strings.TrimPrefix(request.Input[1].Content, "Profile JSON:\n"), "\n\nParameters JSON:", 2)[0]
 				var payload struct {

@@ -30,7 +30,7 @@ func jsonObjectSyntaxFailure(content string) (*json.SyntaxError, int64) {
 	return syntax, int64(start) + syntax.Offset
 }
 
-const jsonObjectInstructions = "Output exactly one complete JSON object matching the requested schema. Do not wrap it in reasoning tags, HTML or Markdown fences, or add commentary or example objects before or after it. Preserve all required document content inside JSON string fields."
+const jsonObjectInstructions = "Output exactly one complete JSON object matching the requested schema. Do not wrap it in reasoning tags, HTML or Markdown fences, or add commentary or example objects before or after it. Preserve all required document content inside JSON string fields. Every JSON string value must be valid JSON: escape every ASCII double quote as \\\" and every backslash as \\\\, and prefer Chinese typographic quotes (“...” or 「...」) instead of unescaped ASCII double quotes inside Chinese prose."
 
 // unwrapJSONResponse removes only complete, recognized presentation wrappers
 // around one JSON object. It does not search prose, HTML, reasoning or nested

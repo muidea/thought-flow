@@ -67,8 +67,19 @@ func TestArchiveGenerationProtocolFailureIsPrivateAndExplicitRetryCanSaveDraft(t
 			Input []struct{ Content string }
 			Text  json.RawMessage
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Input) < 2 || len(request.Input) > 3 || string(request.Text) != `{"format":{"type":"json_object"}}` {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Input) < 2 || len(request.Input) > 3 {
 			t.Error("invalid archive generation request", err)
+			w.WriteHeader(400)
+			return
+		}
+		var tf struct {
+			Format struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			} `json:"format"`
+		}
+		if err := json.Unmarshal(request.Text, &tf); err != nil || tf.Format.Type != "json_schema" || tf.Format.Name != "thoughtflow_document_draft" {
+			t.Error("invalid archive generation text.format", string(request.Text), err)
 			w.WriteHeader(400)
 			return
 		}

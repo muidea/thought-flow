@@ -73,8 +73,14 @@ func TestUnapprovedDesignGenerationStillRequiresNativeJSON(t *testing.T) {
 					Text  json.RawMessage
 				}
 				json.NewDecoder(r.Body).Decode(&request)
-				if string(request.Text) != `{"format":{"type":"json_object"}}` {
-					t.Error("draft generation inherited text fallback")
+				var textFmt struct {
+					Format struct {
+						Type string `json:"type"`
+						Name string `json:"name"`
+					} `json:"format"`
+				}
+				if err := json.Unmarshal(request.Text, &textFmt); err != nil || textFmt.Format.Type != "json_schema" || textFmt.Format.Name != "thoughtflow_document_draft" {
+					t.Error("draft generation inherited unexpected text format", string(request.Text), err)
 				}
 				if !strings.Contains(request.Input[0].Content, "private, unapproved design archive") || !strings.Contains(request.Input[0].Content, "ALL supplied user and assistant") {
 					t.Error("missing draft extraction policy")

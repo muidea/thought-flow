@@ -52,9 +52,15 @@ func TestAutomaticArchiveStopsUnknownGenerationAndExplicitRetryWritesOneThought(
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Retry-After-Ms", "1")
-		if string(request["text"]) != `{"format":{"type":"json_object"}}` {
+		var tf struct {
+			Format struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			} `json:"format"`
+		}
+		if err := json.Unmarshal(request["text"], &tf); err != nil || tf.Format.Type != "json_schema" || tf.Format.Name != "thoughtflow_document_draft" {
 			plain.Add(1)
-			t.Error("archive request omitted json_object")
+			t.Error("archive request omitted json_schema", string(request["text"]), err)
 		}
 		if formatted.Add(1) == 1 {
 			w.WriteHeader(502)

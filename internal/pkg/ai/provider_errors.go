@@ -3,6 +3,7 @@ package ai
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -20,7 +21,18 @@ func (e conversionErrorDetails) unsupported() bool {
 		strings.EqualFold(strings.TrimSpace(e.Type), "conversion_unsupported")
 }
 
-func (e ProviderError) onlyResponseFormatUnsupported() bool {
+func isResponseFormatFeature(feature string) bool {
+	return feature == "response_format" || strings.HasPrefix(feature, "response_format.") ||
+		feature == "text.format" || strings.HasPrefix(feature, "text.format.")
+}
+
+func isJSONSchemaFeature(feature string) bool {
+	return feature == "text.format.json_schema" || strings.HasPrefix(feature, "text.format.json_schema.") ||
+		feature == "response_format.json_schema" || strings.HasPrefix(feature, "response_format.json_schema.") ||
+		feature == "json_schema"
+}
+
+func (e ProviderError) onlyUnsupportedFeature(match func(string) bool) bool {
 	if e.Code != "thoughtflow.ai.conversion_unsupported" {
 		return false
 	}
@@ -31,13 +43,45 @@ func (e ProviderError) onlyResponseFormatUnsupported() bool {
 		if feature == "" {
 			continue
 		}
-		if feature != "response_format" && !strings.HasPrefix(feature, "response_format.") &&
-			feature != "text.format" && !strings.HasPrefix(feature, "text.format.") {
+		if !match(feature) {
 			return false
 		}
 		found = true
 	}
 	return found
+}
+
+func (e ProviderError) onlyResponseFormatUnsupported() bool {
+	return e.onlyUnsupportedFeature(isResponseFormatFeature)
+}
+
+func (e ProviderError) onlyJSONSchemaUnsupported() bool {
+	if e.onlyUnsupportedFeature(isJSONSchemaFeature) {
+		return true
+	}
+	if e.Code != "thoughtflow.ai.http_status" || e.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(e.Message)
+	if !strings.Contains(lower, "json_schema") {
+		return false
+	}
+	for _, marker := range []string{"not support", "unsupported", "unavailable", "invalid", "unrecognized", "unknown", "expected"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isResponseFormatUnsupportedError(err error) bool {
+	var failure ProviderError
+	return errors.As(err, &failure) && failure.onlyResponseFormatUnsupported()
+}
+
+func isJSONSchemaUnsupportedError(err error) bool {
+	var failure ProviderError
+	return errors.As(err, &failure) && failure.onlyJSONSchemaUnsupported()
 }
 
 // Fallback responses still pass the same parsers and business validators. A
