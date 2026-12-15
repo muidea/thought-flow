@@ -271,6 +271,7 @@ export const messages = {
   "capture.archive.resolution_reason": "Explain the resolution",
   "capture.archive.resolve_issue_action": "Mark resolved",
   "capture.archive.issue_resolved": "Contradiction marked resolved. Send \"Archive\" again to retry.",
+  "capture.archive.issue_resolved_more": "Contradiction marked resolved. Resolve the remaining items below before retrying archive.",
   "capture.archive.confirm_inputs": "Save field edits (optional)",
   "capture.archive.save_draft": "Save private draft",
   "capture.archive.recheck": "Generate and check preview",

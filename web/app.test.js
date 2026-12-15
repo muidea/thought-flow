@@ -506,6 +506,7 @@ function loadAppFunctionsWith(opts = {}) {
       captureArchiveStatusMessage,
       openBlockingCaptureIssues,
       resolveCaptureBlockingIssue,
+      bindCaptureBlockingIssueForms,
       refreshActiveScratchpadContext,
       resumeCaptureArchivePolling,
       handleCaptureComposerKeydown,
@@ -3987,4 +3988,129 @@ test("resolveCaptureBlockingIssue patches parameters with If-Match and ignores s
   resolveSlow({ ok: true, json: async () => ({ data: { session_id: "s1", session_generation: 11 } }) });
   assert.equal(await pending, null);
   assert.equal(slowApp._state.capture.activeScratchpad, currentSessionState);
+});
+
+test("multi-contradiction resolution keeps remaining blocking issues visible and bindCaptureBlockingIssueForms manages button state", async () => {
+  const dom = makeDomStub();
+  let mode = "first";
+  let resolveSecondSubmit;
+  const app = loadAppFunctionsWith({
+    dom,
+    exposeState: true,
+    fetch: async () => {
+      if (mode === "first") {
+        return {
+          ok: true,
+          json: async () => ({
+            data: {
+              session_id: "s",
+              session_generation: 27,
+              input_generation: 16,
+              archive_operation: null,
+              archive_preview: null,
+              session_context: {
+                archive_readiness: "blocked",
+                issues: [
+                  { id: "c1", kind: "contradiction", status: "resolved", blocking: true, message: "First conflict", resolution: "done" },
+                  { id: "c2", kind: "contradiction", status: "open", blocking: true, message: "Second conflict" },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      if (mode === "second") {
+        return {
+          ok: true,
+          json: async () => ({
+            data: {
+              session_id: "s",
+              session_generation: 28,
+              input_generation: 16,
+              archive_operation: null,
+              archive_preview: null,
+              session_context: {
+                archive_readiness: "ready",
+                issues: [
+                  { id: "c1", kind: "contradiction", status: "resolved", blocking: true, message: "First conflict", resolution: "done" },
+                  { id: "c2", kind: "contradiction", status: "resolved", blocking: true, message: "Second conflict", resolution: "done 2" },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      return new Promise((resolve) => { resolveSecondSubmit = resolve; });
+    },
+  });
+  app._state.capture.sessionId = "s";
+  app._state.capture.activeScratchpad = {
+    session_id: "s",
+    session_generation: 26,
+    input_generation: 16,
+    archive_operation: { id: "op-1", state: "blocked", input_generation: 16 },
+    session_context: {
+      archive_readiness: "blocked",
+      issues: [
+        { id: "c1", kind: "contradiction", status: "open", blocking: true, message: "First conflict" },
+        { id: "c2", kind: "contradiction", status: "open", blocking: true, message: "Second conflict" },
+      ],
+    },
+  };
+
+  await app.resolveCaptureBlockingIssue("c1", "done");
+  assert.equal(dom.nodes.toast.textContent, "capture.archive.issue_resolved_more");
+  const statusAfterFirst = app.captureArchiveStatusMessage();
+  assert.ok(statusAfterFirst);
+  assert.equal(statusAfterFirst.blockingIssues.length, 1);
+  assert.equal(statusAfterFirst.blockingIssues[0].id, "c2");
+  const htmlAfterFirst = dom.nodes["capture-conversation"].innerHTML;
+  assert.match(htmlAfterFirst, /data-capture-resolve-issue="c2"/);
+  assert.doesNotMatch(htmlAfterFirst, /data-capture-resolve-issue="c1"/);
+
+  mode = "second";
+  await app.resolveCaptureBlockingIssue("c2", "done 2");
+  assert.equal(dom.nodes.toast.textContent, "capture.archive.issue_resolved");
+  assert.equal(app.captureArchiveStatusMessage(), null);
+  assert.doesNotMatch(dom.nodes["capture-conversation"].innerHTML, /data-capture-resolve-issue/);
+
+  // Form submit handler disables button while in-flight and restores it after PATCH failure.
+  const button = { disabled: false, isConnected: true };
+  const input = { value: "manual resolution" };
+  const fakeForm = {
+    dataset: { captureResolveIssue: "c1" },
+    querySelector(selector) {
+      if (selector === '[name="reason"]') return input;
+      if (selector === 'button[type="submit"]') return button;
+      return null;
+    },
+  };
+  const baseDom = makeDomStub();
+  let rejectPatch;
+  const failingApp = loadAppFunctionsWith({
+    dom: {
+      ...baseDom,
+      all(selector) {
+        return selector === "[data-capture-resolve-issue]" ? [fakeForm] : baseDom.all(selector);
+      },
+    },
+    exposeState: true,
+    fetch: () => new Promise((_, reject) => { rejectPatch = reject; }),
+  });
+  failingApp._state.capture.sessionId = "s";
+  failingApp._state.capture.activeScratchpad = {
+    session_id: "s",
+    session_generation: 26,
+    input_generation: 16,
+    archive_operation: { id: "op-1", state: "blocked", input_generation: 16 },
+    session_context: { archive_readiness: "blocked", issues: [{ id: "c1", blocking: true, status: "open", message: "conflict" }] },
+  };
+  failingApp.bindCaptureBlockingIssueForms();
+  assert.equal(typeof fakeForm.onsubmit, "function");
+  const submitPromise = fakeForm.onsubmit({ preventDefault() {} });
+  assert.equal(button.disabled, true);
+  rejectPatch(new Error("server error"));
+  await submitPromise;
+  assert.equal(button.disabled, false);
+  assert.match(baseDom.nodes.toast.textContent, /server error/);
 });

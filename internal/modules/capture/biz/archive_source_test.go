@@ -337,3 +337,69 @@ func TestGeneratedProsePlaceholdersStillBlocked(t *testing.T) {
 		t.Fatalf("expected placeholder validation issue, got %+v", sp.ArchivePreview)
 	}
 }
+
+func TestNormalizePreservedArchiveSourceMarkdownEdgeCases(t *testing.T) {
+	var body strings.Builder
+	body.WriteString("````markdown\n")
+	body.WriteString("```text\n")
+	body.WriteString("nested fence TBD should remain untouched\n")
+	body.WriteString("```\n")
+	body.WriteString("still inside 4-backtick fence TBD\n")
+	body.WriteString("````\n\n")
+	body.WriteString("Backslash escaped literal: \\`TBD\\` outside fence.\n\n")
+	body.WriteString("[ref]: https://example.org/TODO/spec\n\n")
+	body.WriteString("Bare URL stays intact: https://example.org/FIXME/path\n\n")
+	for i := range 24 {
+		fmt.Fprintf(&body, "第 %d 条边界测试说明：确保多级围栏与链接 URL 在摘录保留过程中保持语义与可校验性。\n", i)
+	}
+
+	normalized := normalizePreservedArchiveSource(body.String())
+	if strings.Contains(normalized, "still inside 4-backtick fence `TBD`") || !strings.Contains(normalized, "still inside 4-backtick fence TBD") {
+		t.Fatalf("4-backtick fence was prematurely closed by inner 3-backtick fence:\n%s", normalized)
+	}
+	if !strings.Contains(normalized, "[ref]: https://example.org/TODO/spec") || strings.Contains(normalized, "https://example.org/`TODO`") {
+		t.Fatalf("reference link destination URL was corrupted:\n%s", normalized)
+	}
+	if !strings.Contains(normalized, "<https://example.org/FIXME/path>") || strings.Contains(normalized, "https://example.org/`FIXME`") {
+		t.Fatalf("bare URL was not preserved as valid autolink:\n%s", normalized)
+	}
+	if !strings.Contains(normalized, "\\``TBD`\\`") && !strings.Contains(normalized, "`TBD`") {
+		t.Fatalf("backslash-escaped backtick TBD was not escaped into inline code:\n%s", normalized)
+	}
+
+	// End-to-end validation with blog-post v2 passes cleanly with the normalized excerpt.
+	svc, store, _ := archiveFixture(t, "builtin.blog-post", 2)
+	generator := &blogPostReorgGenerator{}
+	svc.documentGenerator = generator
+	if _, err := store.Update("s", func(sp *scratchpad.Scratchpad) error {
+		sp.Content = "按博文归档"
+		sp.SessionContext.CandidateTitle = "写给 LLM 的 PRD：从说明书到可执行规格"
+		sp.SessionContext.CandidateBody = body.String()
+		sp.SessionContext.DocumentParameters = blogPostParameters()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := svc.BeginPreview("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.PreviewAndArchive(context.Background(), initial); err != nil {
+		t.Fatalf("PreviewAndArchive() error = %v", err)
+	}
+	sp, err := store.Get("s")
+	if err != nil || sp.Operation == nil || sp.Operation.State != "saved" || generator.calls != 1 {
+		var docIssues []models.DocumentIssue
+		if sp.ArchivePreview != nil && sp.ArchivePreview.Document != nil && sp.ArchivePreview.Document.Report != nil {
+			docIssues = sp.ArchivePreview.Document.Report.Issues
+		}
+		t.Fatalf("edge-case preserved excerpt failed archive: op=%+v docIssues=%+v calls=%d err=%v", sp.Operation, docIssues, generator.calls, err)
+	}
+
+	// Reference link carrying a secret query parameter must stay unmodified and still fail with unsafe_link.
+	refUnsafe := longArchiveSource() + "\n[ref]: https://example.org/TODO?token=SECRET\n"
+	preservedUnsafe := normalizePreservedArchiveSource(refUnsafe)
+	if !strings.Contains(preservedUnsafe, "https://example.org/TODO?token=SECRET") {
+		t.Fatalf("unsafe reference link URL was modified: %s", preservedUnsafe)
+	}
+}

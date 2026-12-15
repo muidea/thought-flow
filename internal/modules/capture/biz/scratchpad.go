@@ -1693,15 +1693,19 @@ func normalizeEmbeddedDocumentSection(value string) string {
 func normalizePreservedArchiveSource(value string) string {
 	value = stripDocumentTitle(value)
 	lines := strings.Split(value, "\n")
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	seenHeadings := map[string]int{}
 	for idx, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
+		if fenceLen > 0 {
+			if isClosingFence(trimmed, fenceChar, fenceLen) {
+				fenceChar, fenceLen = 0, 0
+			}
 			continue
 		}
-		if inFence {
+		if ch, n, ok := openingFence(trimmed); ok {
+			fenceChar, fenceLen = ch, n
 			continue
 		}
 		if hashes, title, ok := parseATXHeading(trimmed); ok {
@@ -1725,6 +1729,36 @@ func normalizePreservedArchiveSource(value string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
+func openingFence(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isClosingFence(trimmed string, fenceChar byte, fenceLen int) bool {
+	if len(trimmed) < fenceLen {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != fenceChar {
+			return false
+		}
+	}
+	return true
+}
+
 func parseATXHeading(trimmed string) (int, string, bool) {
 	hashes := 0
 	for hashes < len(trimmed) && hashes < 6 && trimmed[hashes] == '#' {
@@ -1746,6 +1780,10 @@ func escapeEmbeddedSourcePlaceholders(line string) string {
 		out.WriteString(embeddedSourcePlaceholderPattern.ReplaceAllStringFunc(line[flushFrom:end], wrapInlineCode))
 	}
 	for i := 0; i < len(line); {
+		if line[i] == '\\' && i+1 < len(line) {
+			i += 2
+			continue
+		}
 		if line[i] == '`' {
 			openLen := 1
 			for i+openLen < len(line) && line[i+openLen] == '`' {
@@ -1781,10 +1819,60 @@ func escapeEmbeddedSourcePlaceholders(line string) string {
 				continue
 			}
 		}
+		if hasHTTPURLPrefix(line, i) {
+			if closeEnd := findURLEnd(line, i); closeEnd > i {
+				flush(i)
+				urlText := line[i:closeEnd]
+				if !isLinkReferenceURLStart(line, i) && embeddedSourcePlaceholderPattern.MatchString(urlText) {
+					out.WriteByte('<')
+					out.WriteString(urlText)
+					out.WriteByte('>')
+				} else {
+					out.WriteString(urlText)
+				}
+				i = closeEnd
+				flushFrom = closeEnd
+				continue
+			}
+		}
 		i++
 	}
 	flush(len(line))
 	return out.String()
+}
+
+func hasHTTPURLPrefix(line string, idx int) bool {
+	if idx > 0 {
+		prev := line[idx-1]
+		if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') {
+			return false
+		}
+	}
+	rest := line[idx:]
+	return (len(rest) >= 7 && strings.EqualFold(rest[:7], "http://")) ||
+		(len(rest) >= 8 && strings.EqualFold(rest[:8], "https://"))
+}
+
+func isLinkReferenceURLStart(line string, urlIdx int) bool {
+	j := urlIdx - 1
+	for j >= 0 && (line[j] == ' ' || line[j] == '\t') {
+		j--
+	}
+	if j < 2 || line[j] != ':' || line[j-1] != ']' {
+		return false
+	}
+	label := strings.TrimLeft(line[:j-1], " ")
+	return strings.HasPrefix(label, "[") && len(label) >= 2 && !strings.ContainsAny(label[1:], "[]")
+}
+
+func findURLEnd(line string, start int) int {
+	for i := start; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '\t', '\r', '\n', ')', '>', '"', '\'':
+			return i
+		}
+	}
+	return len(line)
 }
 
 func findClosingBacktickRun(line string, start, targetLen int) int {

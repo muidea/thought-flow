@@ -159,6 +159,45 @@ func TestArchiveResolvedIssueNotReopenedAndDiagnosticsNonBlocking(t *testing.T) 
 		t.Fatal("resolution not durable")
 	}
 }
+
+func TestPatchParametersResolvesDocumentSetBlockingContradiction(t *testing.T) {
+	svc, _, capture := archiveFixture(t, "builtin.note", 1)
+	svc.SetDocumentSetCatalog(func() []documentprofile.DocumentProfileDescriptor {
+		return []documentprofile.DocumentProfileDescriptor{{
+			OutputKind:   "document_set",
+			ID:           "builtin.engineering-design-set",
+			Version:      1,
+			Family:       models.DocumentFamilyDesign,
+			ContractHash: "sha256:test-set-hash",
+		}}
+	})
+	sp, e := svc.UpdateSessionContext("s", scratchpad.SessionContext{
+		CandidateProfileID:      "builtin.engineering-design-set",
+		CandidateProfileVersion: 1,
+		CandidateProfileKind:    "document_set",
+		Issues:                  mergeIssues(nil, []models.CaptureIssue{{Kind: "contradiction", Message: "Conflicting storage target"}}, nil),
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if sp.SessionContext.CandidateProfileKind != "document_set" || sp.SessionContext.ArchiveReadiness != "blocked" || len(sp.SessionContext.Conflicts) != 1 {
+		t.Fatalf("expected blocked document_set context, got %+v", sp.SessionContext)
+	}
+	if _, e := svc.PatchParameters("s", sp.SessionGeneration, map[string]string{"audience": "engineers"}, nil); !errors.Is(e, ErrCaptureParameters) {
+		t.Fatalf("expected ErrCaptureParameters for document_set parameter values, got %v", e)
+	}
+	fixed, e := svc.PatchParameters("s", sp.SessionGeneration, nil, map[string]string{sp.SessionContext.Issues[0].ID: "Use Postgres, confirmed by user"})
+	if e != nil {
+		t.Fatalf("PatchParameters() failed to resolve document_set contradiction: %v", e)
+	}
+	if fixed.SessionContext.ArchiveReadiness != "ready" || len(fixed.SessionContext.Conflicts) != 0 || fixed.SessionContext.Issues[0].Status != "resolved" || fixed.SessionContext.CandidateProfileKind != "document_set" {
+		t.Fatalf("unexpected resolved document_set state: %+v", fixed.SessionContext)
+	}
+	reloaded, err := scratchpad.New(filepath.Join(capture.workspace.RootPath, "sessions")).Get("s")
+	if err != nil || reloaded.SessionContext.ArchiveReadiness != "ready" || reloaded.SessionContext.Issues[0].Resolution == "" {
+		t.Fatalf("document_set resolution not durable: %+v err=%v", reloaded, err)
+	}
+}
 func TestArchiveStaleChangesNeverPublishCandidateHead(t *testing.T) {
 	for _, change := range []string{"parameter", "profile", "strategy", "target", "delete"} {
 		t.Run(change, func(t *testing.T) {

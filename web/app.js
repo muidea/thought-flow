@@ -2723,8 +2723,9 @@ async function resolveCaptureBlockingIssue(issueId, reason) {
   if (!updated || !scope.isCurrent()) return null;
   state.capture.activeScratchpad = updated;
   state.capture.archivePreview = updated.archive_preview || null;
+  const remaining = openBlockingCaptureIssues(updated).length;
   renderCaptureConversation();
-  toast(t("capture.archive.issue_resolved"));
+  toast(t(remaining > 0 ? "capture.archive.issue_resolved_more" : "capture.archive.issue_resolved"));
   return updated;
 }
 
@@ -2763,9 +2764,23 @@ function captureValidationMessage(issue) {
 function captureArchiveStatusMessage() {
   if (captureSetClarificationFeedback()) return null;
   const sp = state.capture.activeScratchpad;
+  if (!sp || sp.session_id !== state.capture.sessionId) return null;
   const operation = sp?.archive_operation;
   const statuses = ["preparing", "saving", "saved", "draft_saved", "needs_input", "blocked", "ready", "interrupted", "conflicted", "failed"];
-  if (!sp || sp.session_id !== state.capture.sessionId || !statuses.includes(operation?.state)) return null;
+  const openBlocking = openBlockingCaptureIssues(sp);
+  if (!statuses.includes(operation?.state)) {
+    if (sp.session_context?.archive_readiness === "blocked" && openBlocking.length > 0) {
+      return {
+        role: "system",
+        kind: "archive_status",
+        text: t("capture.archive.state.blocked"),
+        error: t("capture.archive.resolve_issues"),
+        blockingIssues: openBlocking,
+        thoughtId: "",
+      };
+    }
+    return null;
+  }
   // A later turn can fail before scheduling an archive. Keep the old operation
   // in durable history, but do not present its failure as this turn's result.
   if (["failed", "blocked", "conflicted", "interrupted"].includes(operation.state) &&
@@ -2773,7 +2788,7 @@ function captureArchiveStatusMessage() {
       Number.isSafeInteger(operation.input_generation) && operation.input_generation > 0 &&
       operation.input_generation !== sp.input_generation) return null;
   const issues = (sp.archive_preview?.validation?.issues || []).filter((issue) => issue.severity !== "warning");
-  const blockingIssues = ["blocked", "needs_input"].includes(operation.state) ? openBlockingCaptureIssues(sp) : [];
+  const blockingIssues = ["blocked", "needs_input"].includes(operation.state) ? openBlocking : [];
   const requiresJSONProvider = operation.state === "failed" &&
     String(operation.error || "").includes("thoughtflow.ai.conversion_unsupported") &&
     /response_format|text\.format/.test(String(operation.error || ""));

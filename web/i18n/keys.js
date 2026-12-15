@@ -279,6 +279,7 @@ export const Key = Object.freeze({
   CaptureArchiveResolutionReason: "capture.archive.resolution_reason",
   CaptureArchiveResolveIssueAction: "capture.archive.resolve_issue_action",
   CaptureArchiveIssueResolved: "capture.archive.issue_resolved",
+  CaptureArchiveIssueResolvedMore: "capture.archive.issue_resolved_more",
   CaptureArchiveConfirmInputs: "capture.archive.confirm_inputs",
   CaptureArchiveSaveDraft: "capture.archive.save_draft",
   CaptureArchiveRecheck: "capture.archive.recheck",

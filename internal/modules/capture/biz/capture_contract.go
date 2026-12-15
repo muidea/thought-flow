@@ -224,27 +224,32 @@ func (s *ScratchpadService) PatchParameters(id string, generation uint64, values
 		if sp.SessionGeneration != generation {
 			return scratchpad.ErrConflict
 		}
-		p, err := s.resolveArchiveProfile(*sp, nil)
-		if err != nil {
-			return err
-		}
-		allowed := map[string]bool{}
-		for _, in := range p.Inputs {
-			allowed[in.Key] = true
-		}
-		if sp.SessionContext.DocumentParameters == nil {
-			sp.SessionContext.DocumentParameters = map[string]string{}
-		}
-		if sp.SessionContext.ParameterValues == nil {
-			sp.SessionContext.ParameterValues = map[string]scratchpad.ParameterValue{}
-		}
-		for key, value := range values {
-			if !allowed[key] {
-				return fmt.Errorf("%w: unknown profile input: %s", ErrCaptureParameters, key)
+		if len(values) > 0 {
+			if sp.SessionContext.CandidateProfileKind == "document_set" || sp.SessionContext.FrozenSetProfile != nil {
+				return fmt.Errorf("%w: document set sessions do not accept document parameters", ErrCaptureParameters)
 			}
-			value = strings.TrimSpace(value)
-			sp.SessionContext.DocumentParameters[key] = value
-			sp.SessionContext.ParameterValues[key] = scratchpad.ParameterValue{Value: value, Source: "user", Confirmed: true}
+			p, err := s.resolveArchiveProfile(*sp, nil)
+			if err != nil {
+				return err
+			}
+			allowed := map[string]bool{}
+			for _, in := range p.Inputs {
+				allowed[in.Key] = true
+			}
+			if sp.SessionContext.DocumentParameters == nil {
+				sp.SessionContext.DocumentParameters = map[string]string{}
+			}
+			if sp.SessionContext.ParameterValues == nil {
+				sp.SessionContext.ParameterValues = map[string]scratchpad.ParameterValue{}
+			}
+			for key, value := range values {
+				if !allowed[key] {
+					return fmt.Errorf("%w: unknown profile input: %s", ErrCaptureParameters, key)
+				}
+				value = strings.TrimSpace(value)
+				sp.SessionContext.DocumentParameters[key] = value
+				sp.SessionContext.ParameterValues[key] = scratchpad.ParameterValue{Value: value, Source: "user", Confirmed: true}
+			}
 		}
 		if len(sources) > 0 {
 			for _, link := range sources[0] {
