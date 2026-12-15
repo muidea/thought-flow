@@ -160,3 +160,180 @@ func TestArchiveWarningsDoNotRequestMissingInputs(t *testing.T) {
 		}
 	}
 }
+
+type blogPostReorgGenerator struct {
+	calls        int
+	placeholder  bool
+	candidateDoc models.DocumentDraft
+}
+
+func (g *blogPostReorgGenerator) GenerateDocument(_ context.Context, _ ai.DocumentGenerationRequest) (models.DocumentDraft, error) {
+	g.calls++
+	if g.candidateDoc.Title != "" {
+		return g.candidateDoc, nil
+	}
+	bodyText := "### 四类依赖\n\n组织任务时应区分硬依赖与软依赖。\n\n### 动手流程\n\n- 环境：本地 Go 工具链与测试仓库。\n- 输入：需求清单、契约定义与依赖表。\n- 步骤：先冻结契约再并行拆解垂直切片。\n- 预期输出：每项任务都有可判定验收条件。\n- 验证：通过自动化单测与接口检查确认完成。\n- 失败：若出现环或未决待定项，先拆分契约任务或标注负责人与截止日期。"
+	if g.placeholder {
+		bodyText += "\n\n待补充具体实现章节与 TBD 条目。"
+	}
+	return models.DocumentDraft{
+		Title:   "写给 LLM 的 PRD：从说明书到可执行规格",
+		Summary: "给 LLM 用的 PRD 应是可执行规格说明书。",
+		Sections: map[string]models.DocumentSection{
+			"lead":       {Content: "本文介绍如何编写面向 LLM 的可执行 PRD。"},
+			"body":       {Content: bodyText},
+			"example":    {Content: "### 订单导出规格示例\n\n通过独立契约与覆盖矩阵把功能拆分为可验收切片（上述示例仅作写法说明，未运行验证）。"},
+			"conclusion": {Content: "先冻结编号、契约文件与范围闸门，再按拓扑分层推进开发。"},
+		},
+	}, nil
+}
+
+func blogPostParameters() map[string]string {
+	return map[string]string{
+		"audience":     "产品经理与工程师",
+		"core_message": "给 LLM 用的 PRD 应是可执行规格说明书",
+		"purpose":      "团队分享面向 LLM 的 PRD 编写方法",
+		"subtype":      "tutorial",
+	}
+}
+
+func TestReorganizedArchivePreservesSourceWithLiteralPlaceholdersAndMatchingHeadings(t *testing.T) {
+	svc, store, capture := archiveFixture(t, "builtin.blog-post", 2)
+	generator := &blogPostReorgGenerator{}
+	svc.documentGenerator = generator
+
+	var src strings.Builder
+	src.WriteString("# 四类依赖\n\n")
+	src.WriteString("## 四类依赖\n\n")
+	src.WriteString("### 四类依赖\n\n")
+	src.WriteString("- 不确定处写 TBD(负责人, 截止日期)：LLM 遇 TBD 会停下来问，也不要遗留 {{template_var}} 或待补充。\n")
+	src.WriteString("- 已转义示例保持原样：`TBD` 与 ``TODO`` 不应重复包裹。\n\n")
+	src.WriteString("| 类型 | 含义 | 表达 | 是否阻断 |\n")
+	src.WriteString("| --- | --- | --- | --- |\n")
+	src.WriteString("| 决策依赖 | 需对方先做技术选型 | depends_on + 时间盒 TBD | 是 |\n\n")
+	src.WriteString("## 四类依赖\n\n")
+	for i := range 24 {
+		fmt.Fprintf(&src, "第 %d 条讨论纪要：把需求从模糊描述改写为可执行输入输出与错误码规范，并用独立只读契约解耦多任务并发开发。\n", i)
+	}
+	source := src.String()
+
+	_, err := store.Update("s", func(sp *scratchpad.Scratchpad) error {
+		sp.Content = "按博文归档"
+		sp.SessionContext.CandidateTitle = "写给 LLM 的 PRD：从说明书到可执行规格"
+		sp.SessionContext.CandidateBody = source
+		sp.SessionContext.DocumentParameters = blogPostParameters()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := svc.BeginPreview("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.PreviewAndArchive(context.Background(), initial); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := store.Get("s")
+	if err != nil || sp.Operation == nil || sp.Operation.State != "saved" || sp.CommittedThoughtID == "" || generator.calls != 1 {
+		t.Fatalf("archive with preserved TBD/headings did not finish in one call: op=%+v preview=%+v calls=%d err=%v", sp.Operation, sp.ArchivePreview, generator.calls, err)
+	}
+	thought, err := capture.GetThought(context.Background(), sp.CommittedThoughtID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := thought.Content.AINotes
+	if strings.Count(notes, "### 会话素材摘录") != 1 {
+		t.Fatalf("expected single preserved excerpt heading, got notes:\n%s", notes)
+	}
+	if !strings.Contains(notes, "#### 四类依赖") || !strings.Contains(notes, "#### 四类依赖 (2)") {
+		t.Fatalf("expected demoted/deduped #### headings in preserved excerpt")
+	}
+	if !strings.Contains(notes, "`TBD`") || !strings.Contains(notes, "`{{template_var}}`") || !strings.Contains(notes, "`待补充`") {
+		t.Fatalf("expected literal placeholders inside excerpt to be wrapped in inline code")
+	}
+	if strings.Contains(notes, "`` `TBD` ``") || strings.Contains(notes, "````") {
+		t.Fatalf("already-quoted code spans were double-wrapped: %s", notes)
+	}
+}
+
+func TestSourceRetentionStillRejectsUnsafeLinksWithPlaceholderTokensInURL(t *testing.T) {
+	svc, store, capture := archiveFixture(t, "builtin.research-report", 2)
+	source := longArchiveSource() + "\n[private](https://example.org/TODO?token=SECRET)\n"
+	preserved := normalizePreservedArchiveSource(source)
+	if !strings.Contains(preserved, "https://example.org/TODO?token=SECRET") || strings.Contains(preserved, "https://example.org/`TODO`") {
+		t.Fatalf("link destination URL was unexpectedly rewritten: %s", preserved)
+	}
+	svc.documentGenerator = &reorganizedArchiveGenerator{}
+	if _, err := store.Update("s", func(sp *scratchpad.Scratchpad) error {
+		sp.SessionContext.CandidateBody = source
+		sp.SessionContext.DocumentParameters = inferredResearchParameters()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := svc.BeginPreview("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = svc.PreviewAndArchive(context.Background(), sp)
+	sp, err = store.Get("s")
+	if err != nil || sp.CommittedThoughtID != "" || sp.Operation.State == "saved" {
+		t.Fatalf("unsafe link source was unexpectedly saved: %+v err=%v", sp, err)
+	}
+	notes, listErr := capture.ListThoughts(context.Background())
+	if listErr != nil || len(notes) != 0 {
+		t.Fatalf("failed content written: %v", listErr)
+	}
+	foundUnsafe := false
+	if sp.ArchivePreview != nil {
+		for _, issue := range sp.ArchivePreview.Validation.Issues {
+			if issue.Code == "unsafe_link" {
+				foundUnsafe = true
+			}
+		}
+	}
+	if !foundUnsafe {
+		t.Fatalf("expected unsafe_link issue to remain enforced, got %+v", sp.ArchivePreview)
+	}
+}
+
+func TestGeneratedProsePlaceholdersStillBlocked(t *testing.T) {
+	svc, store, capture := archiveFixture(t, "builtin.blog-post", 2)
+	generator := &blogPostReorgGenerator{placeholder: true}
+	svc.documentGenerator = generator
+
+	if _, err := store.Update("s", func(sp *scratchpad.Scratchpad) error {
+		sp.Content = "按博文归档"
+		sp.SessionContext.CandidateTitle = "写给 LLM 的 PRD：从说明书到可执行规格"
+		sp.SessionContext.CandidateBody = "简短讨论素材，不含任何额外占位符。"
+		sp.SessionContext.DocumentParameters = blogPostParameters()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := svc.BeginPreview("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = svc.PreviewAndArchive(context.Background(), initial)
+	sp, err := store.Get("s")
+	if err != nil || sp.CommittedThoughtID != "" || sp.Operation == nil || sp.Operation.State != "blocked" {
+		t.Fatalf("generated prose placeholders should stay blocked, got op=%+v err=%v", sp.Operation, err)
+	}
+	notes, listErr := capture.ListThoughts(context.Background())
+	if listErr != nil || len(notes) != 0 {
+		t.Fatalf("blocked content written: %v", listErr)
+	}
+	foundPlaceholder := false
+	if sp.ArchivePreview != nil {
+		for _, issue := range sp.ArchivePreview.Validation.Issues {
+			if issue.Code == "placeholder" {
+				foundPlaceholder = true
+			}
+		}
+	}
+	if !foundPlaceholder {
+		t.Fatalf("expected placeholder validation issue, got %+v", sp.ArchivePreview)
+	}
+}

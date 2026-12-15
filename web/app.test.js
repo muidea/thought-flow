@@ -504,6 +504,8 @@ function loadAppFunctionsWith(opts = {}) {
       renderCaptureBubbleBody,
       renderCaptureConversation,
       captureArchiveStatusMessage,
+      openBlockingCaptureIssues,
+      resolveCaptureBlockingIssue,
       refreshActiveScratchpadContext,
       resumeCaptureArchivePolling,
       handleCaptureComposerKeydown,
@@ -3864,4 +3866,125 @@ test("lifecycle status banner and typed document panel expose unified 4-state se
     content: { original: "Body" },
   });
   assert.doesNotMatch(plainHTML, /tf-lifecycle-banner/);
+});
+
+test("capture blocked archive renders only open blocking contradictions safely without exposing diagnostics or limitations", () => {
+  const dom = makeDomStub();
+  const app = loadAppFunctionsWith({ dom, exposeState: true });
+  app._state.capture.sessionId = "s";
+  app._state.capture.activeScratchpad = {
+    session_id: "s",
+    session_generation: 26,
+    input_generation: 16,
+    archive_operation: { id: "op-1", state: "blocked", input_generation: 16 },
+    archive_preview: {
+      validation: {
+        status: "invalid",
+        issues: [{ code: "thoughtflow.archive.conflicts_unresolved", severity: "error", message: "session context contains unresolved conflicts" }],
+      },
+    },
+    session_context: {
+      issues: [
+        { id: "c1", kind: "contradiction", status: "open", blocking: true, message: "Contradiction <script>alert(1)</script> typo 以来/依赖" },
+        { id: "c2", kind: "contradiction", status: "resolved", blocking: true, message: "RESOLVED_CONTRADICTION" },
+        { id: "l1", kind: "limitation", status: "open", blocking: false, message: "OPEN_LIMITATION" },
+        { id: "d1", kind: "diagnostic", status: "open", blocking: false, message: "INTERNAL_DIAGNOSTIC" },
+      ],
+    },
+  };
+
+  const open = app.openBlockingCaptureIssues(app._state.capture.activeScratchpad);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].id, "c1");
+
+  const status = app.captureArchiveStatusMessage();
+  assert.equal(status.blockingIssues.length, 1);
+  app.renderCaptureConversation();
+
+  const html = dom.nodes["capture-conversation"].innerHTML;
+  assert.match(html, /data-capture-blocking-issues/);
+  assert.match(html, /data-capture-resolve-issue="c1"/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>/i);
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+  assert.doesNotMatch(html, /RESOLVED_CONTRADICTION|OPEN_LIMITATION|INTERNAL_DIAGNOSTIC/);
+
+  app._state.capture.activeScratchpad.archive_operation.state = "saved";
+  app._state.capture.activeScratchpad.committed_thought_id = "t-1";
+  assert.equal(app.captureArchiveStatusMessage().blockingIssues.length, 0);
+  app.renderCaptureConversation();
+  assert.doesNotMatch(dom.nodes["capture-conversation"].innerHTML, /data-capture-resolve-issue/);
+});
+
+test("resolveCaptureBlockingIssue patches parameters with If-Match and ignores stale cross-session replies", async () => {
+  const dom = makeDomStub();
+  const requests = [];
+  const app = loadAppFunctionsWith({
+    dom,
+    exposeState: true,
+    fetch: async (url, options = {}) => {
+      requests.push({ url, method: options.method || "GET", headers: options.headers || {}, body: options.body });
+      return {
+        ok: true,
+        json: async () => ({
+          data: {
+            session_id: "s",
+            session_generation: 27,
+            input_generation: 16,
+            archive_operation: null,
+            archive_preview: null,
+            session_context: {
+              issues: [{ id: "c1", kind: "contradiction", status: "resolved", blocking: true, message: "typo 以来/依赖", resolution: "confirmed" }],
+            },
+          },
+        }),
+      };
+    },
+  });
+  app._state.capture.sessionId = "s";
+  app._state.capture.activeScratchpad = {
+    session_id: "s",
+    session_generation: 26,
+    input_generation: 16,
+    archive_operation: { id: "op-1", state: "blocked", input_generation: 16 },
+    session_context: {
+      issues: [{ id: "c1", kind: "contradiction", status: "open", blocking: true, message: "typo 以来/依赖" }],
+    },
+  };
+
+  const updated = await app.resolveCaptureBlockingIssue("c1", "confirmed");
+  assert.equal(updated.session_generation, 27);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "PATCH");
+  assert.equal(requests[0].url, "/api/capture/sessions/s/parameters");
+  assert.equal(requests[0].headers["If-Match"], "26");
+  assert.deepEqual(JSON.parse(requests[0].body), { resolutions: { c1: "confirmed" } });
+  assert.equal(requests.filter((r) => /\/archive(\/preview)?$/.test(r.url)).length, 0);
+  assert.equal(app.captureArchiveStatusMessage(), null);
+  assert.doesNotMatch(dom.nodes["capture-conversation"].innerHTML, /data-capture-resolve-issue/);
+  assert.equal(dom.nodes.toast.textContent, "capture.archive.issue_resolved");
+
+  // Stale response after switching sessions must not mutate the newly selected session.
+  let resolveSlow;
+  const slowApp = loadAppFunctionsWith({
+    dom: makeDomStub(),
+    exposeState: true,
+    fetch: () => new Promise((resolve) => { resolveSlow = resolve; }),
+  });
+  slowApp._state.capture.sessionId = "s1";
+  slowApp._state.capture.activeScratchpad = {
+    session_id: "s1",
+    session_generation: 10,
+    input_generation: 5,
+    archive_operation: { id: "op-s1", state: "blocked", input_generation: 5 },
+    session_context: { issues: [{ id: "c1", blocking: true, status: "open", message: "old" }] },
+  };
+  const pending = slowApp.resolveCaptureBlockingIssue("c1", "ok");
+  slowApp.beginCaptureSelection();
+  slowApp._state.capture.sessionId = "s2";
+  const currentSessionState = { session_id: "s2", session_generation: 1, input_generation: 1 };
+  slowApp._state.capture.activeScratchpad = currentSessionState;
+  resolveSlow({ ok: true, json: async () => ({ data: { session_id: "s1", session_generation: 11 } }) });
+  assert.equal(await pending, null);
+  assert.equal(slowApp._state.capture.activeScratchpad, currentSessionState);
 });

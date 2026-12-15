@@ -269,6 +269,8 @@ export const messages = {
   "capture.archive.check_failed": "检查未通过",
   "capture.archive.source_content_missing": "生成文档未完整保留会话素材，尚未归档。原有输入已保留，请再次要求归档；无需重复补充已有内容。",
   "capture.archive.resolution_reason": "填写解决理由",
+  "capture.archive.resolve_issue_action": "确认解除",
+  "capture.archive.issue_resolved": "已解除该矛盾，可再次发送“归档”重试。",
   "capture.archive.confirm_inputs": "保存字段修改（可选）",
   "capture.archive.save_draft": "保存私有草稿",
   "capture.archive.recheck": "重新生成并检查预览",

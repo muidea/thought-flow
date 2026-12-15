@@ -1563,12 +1563,17 @@ func applyArchiveContextValidation(preview *scratchpad.ArchivePreview, sp scratc
 	}
 }
 
+var embeddedSourcePlaceholderPattern = regexp.MustCompile(`(?i)\{\{[^}]*\}\}|\b(TODO|TBD|FIXME)\b|待补充|待填写|待完善`)
+
 func archiveSourceCoverageIssue(source, rendered string) *models.ValidationIssue {
 	source = strings.TrimSpace(source)
 	if len([]rune(source)) < 1000 {
 		return nil
 	}
-	if strings.Contains(compactText(rendered), compactText(source)) || archiveTextLineCoverage(rendered, source) >= 0.1 {
+	preserved := normalizePreservedArchiveSource(source)
+	if strings.Contains(compactText(rendered), compactText(source)) ||
+		(preserved != "" && strings.Contains(compactText(rendered), compactText(preserved))) ||
+		archiveTextLineCoverage(rendered, source) >= 0.1 {
 		return nil
 	}
 	return &models.ValidationIssue{
@@ -1582,7 +1587,7 @@ func archiveSourceCoverageIssue(source, rendered string) *models.ValidationIssue
 // It remains subject to the same size, Markdown, link and document validation as
 // generated content. Never clip source text or invent an undeclared appendix.
 func preserveArchiveSource(request ai.DocumentGenerationRequest, draft *models.DocumentDraft) bool {
-	material := normalizeEmbeddedDocumentSection(request.Context.Body)
+	material := normalizePreservedArchiveSource(request.Context.Body)
 	for _, section := range draft.Sections {
 		if strings.Contains(compactText(section.Content), compactText(material)) {
 			return false
@@ -1683,6 +1688,182 @@ func normalizeEmbeddedDocumentSection(value string) string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func normalizePreservedArchiveSource(value string) string {
+	value = stripDocumentTitle(value)
+	lines := strings.Split(value, "\n")
+	inFence := false
+	seenHeadings := map[string]int{}
+	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if hashes, title, ok := parseATXHeading(trimmed); ok {
+			level := hashes
+			if level < 4 {
+				level = 4
+			}
+			if title != "" {
+				key := fmt.Sprintf("%d:%s", level, title)
+				seenHeadings[key]++
+				if seenHeadings[key] > 1 {
+					title = fmt.Sprintf("%s (%d)", title, seenHeadings[key])
+				}
+			}
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			lines[idx] = indent + strings.Repeat("#", level) + " " + title
+			continue
+		}
+		lines[idx] = escapeEmbeddedSourcePlaceholders(line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func parseATXHeading(trimmed string) (int, string, bool) {
+	hashes := 0
+	for hashes < len(trimmed) && hashes < 6 && trimmed[hashes] == '#' {
+		hashes++
+	}
+	if hashes == 0 || hashes >= len(trimmed) || (trimmed[hashes] != ' ' && trimmed[hashes] != '\t') {
+		return 0, "", false
+	}
+	return hashes, strings.TrimSpace(trimmed[hashes+1:]), true
+}
+
+func escapeEmbeddedSourcePlaceholders(line string) string {
+	var out strings.Builder
+	flushFrom := 0
+	flush := func(end int) {
+		if end <= flushFrom {
+			return
+		}
+		out.WriteString(embeddedSourcePlaceholderPattern.ReplaceAllStringFunc(line[flushFrom:end], wrapInlineCode))
+	}
+	for i := 0; i < len(line); {
+		if line[i] == '`' {
+			openLen := 1
+			for i+openLen < len(line) && line[i+openLen] == '`' {
+				openLen++
+			}
+			if closeEnd := findClosingBacktickRun(line, i+openLen, openLen); closeEnd > 0 {
+				flush(i)
+				out.WriteString(line[i:closeEnd])
+				i = closeEnd
+				flushFrom = closeEnd
+				continue
+			}
+			i += openLen
+			continue
+		}
+		if line[i] == ']' && i+1 < len(line) && line[i+1] == '(' {
+			if closeEnd := findLinkDestinationEnd(line, i+2); closeEnd > 0 {
+				flush(i)
+				out.WriteString(line[i:closeEnd])
+				i = closeEnd
+				flushFrom = closeEnd
+				continue
+			}
+			i += 2
+			continue
+		}
+		if hasAutolinkPrefix(line[i:]) {
+			if closeEnd := findAutolinkEnd(line, i+1); closeEnd > 0 {
+				flush(i)
+				out.WriteString(line[i:closeEnd])
+				i = closeEnd
+				flushFrom = closeEnd
+				continue
+			}
+		}
+		i++
+	}
+	flush(len(line))
+	return out.String()
+}
+
+func findClosingBacktickRun(line string, start, targetLen int) int {
+	for i := start; i < len(line); {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		runLen := 1
+		for i+runLen < len(line) && line[i+runLen] == '`' {
+			runLen++
+		}
+		if runLen == targetLen {
+			return i + runLen
+		}
+		i += runLen
+	}
+	return -1
+}
+
+func findLinkDestinationEnd(line string, start int) int {
+	depth := 1
+	for i := start; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
+		switch line[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+func hasAutolinkPrefix(s string) bool {
+	if len(s) >= 8 && strings.EqualFold(s[:8], "<http://") {
+		return true
+	}
+	if len(s) >= 9 && strings.EqualFold(s[:9], "<https://") {
+		return true
+	}
+	return false
+}
+
+func findAutolinkEnd(line string, start int) int {
+	for i := start; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '\t', '<':
+			return -1
+		case '>':
+			return i + 1
+		}
+	}
+	return -1
+}
+
+func wrapInlineCode(token string) string {
+	maxRun, run := 0, 0
+	for i := 0; i < len(token); i++ {
+		if token[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(token, "`") || strings.HasSuffix(token, "`") {
+		return fence + " " + token + " " + fence
+	}
+	return fence + token + fence
 }
 
 func preferredArchiveSectionKeys(request ai.DocumentGenerationRequest, draft models.DocumentDraft) []string {

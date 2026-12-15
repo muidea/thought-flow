@@ -2460,7 +2460,10 @@ function captureRoleClass(role) {
 function renderCaptureBubbleBody(msg) {
   if (msg.kind === "archive_status") {
     const link = msg.thoughtId ? `<p><a href="${escapeHTML(buildRouteHash("thoughts", { thoughtId: msg.thoughtId }, { id: msg.thoughtId }))}">${escapeHTML(msg.thoughtId)}</a></p>` : "";
-    return `<div class="tf-msg-body"><p>${escapeHTML(msg.text)}</p>${msg.error ? `<p>${escapeHTML(msg.error)}</p>` : ""}${link}</div>`;
+    const blockingHTML = Array.isArray(msg.blockingIssues) && msg.blockingIssues.length
+      ? `<div class="tf-capture-blocking-issues" data-capture-blocking-issues><ul class="tf-capture-blocking-list">${msg.blockingIssues.map((issue) => `<li class="tf-capture-blocking-item"><p class="tf-capture-blocking-message">${escapeHTML(issue.message)}</p><form class="tf-capture-resolve-form" data-capture-resolve-issue="${escapeHTML(issue.id)}"><input class="tf-capture-resolve-input" type="text" name="reason" required placeholder="${escapeHTML(t("capture.archive.resolution_reason"))}" aria-label="${escapeHTML(t("capture.archive.resolution_reason"))}"><button class="tf-btn" type="submit">${escapeHTML(t("capture.archive.resolve_issue_action"))}</button></form></li>`).join("")}</ul></div>`
+      : "";
+    return `<div class="tf-msg-body"><p>${escapeHTML(msg.text)}</p>${msg.error ? `<p class="tf-capture-archive-error">${escapeHTML(msg.error)}</p>` : ""}${blockingHTML}${link}</div>`;
   }
 
   if (msg.thoughtId) {
@@ -2688,6 +2691,62 @@ function renderCaptureConversation() {
   list.scrollTop = list.scrollHeight;
   renderCaptureLockIndicator();
  bindSetReviewButtons();
+ bindCaptureBlockingIssueForms();
+}
+
+function openBlockingCaptureIssues(sp) {
+  const issues = sp?.session_context?.issues || sp?.SessionContext?.issues || [];
+  return issues.filter((item) =>
+    item &&
+    item.id &&
+    item.blocking === true &&
+    item.status !== "resolved" &&
+    stringsTrim(item.message)
+  );
+}
+
+async function resolveCaptureBlockingIssue(issueId, reason) {
+  const sp = state.capture.activeScratchpad;
+  const sessionId = stringsTrim(sp?.session_id || state.capture.sessionId);
+  const trimmedId = stringsTrim(issueId);
+  const trimmedReason = stringsTrim(reason);
+  const generation = Number(sp?.session_generation);
+  if (!sessionId || !trimmedId || !trimmedReason || !Number.isSafeInteger(generation) || generation <= 0) {
+    return null;
+  }
+  const scope = captureRequestScope();
+  const updated = await captureAPI(scope, `/api/capture/sessions/${encodeURIComponent(sessionId)}/parameters`, {
+    method: "PATCH",
+    headers: { "If-Match": String(generation) },
+    body: JSON.stringify({ resolutions: { [trimmedId]: trimmedReason } }),
+  });
+  if (!updated || !scope.isCurrent()) return null;
+  state.capture.activeScratchpad = updated;
+  state.capture.archivePreview = updated.archive_preview || null;
+  renderCaptureConversation();
+  toast(t("capture.archive.issue_resolved"));
+  return updated;
+}
+
+function bindCaptureBlockingIssueForms() {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll("[data-capture-resolve-issue]").forEach((form) => {
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const input = form.querySelector?.('[name="reason"]') || form.elements?.reason;
+      const button = form.querySelector?.('button[type="submit"]');
+      const reason = stringsTrim(input?.value);
+      if (!reason) return;
+      if (button) button.disabled = true;
+      try {
+        await resolveCaptureBlockingIssue(form.dataset?.captureResolveIssue || form.getAttribute?.("data-capture-resolve-issue"), reason);
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        if (button && button.isConnected !== false) button.disabled = false;
+      }
+    };
+  });
 }
 
 function captureValidationMessage(issue) {
@@ -2714,6 +2773,7 @@ function captureArchiveStatusMessage() {
       Number.isSafeInteger(operation.input_generation) && operation.input_generation > 0 &&
       operation.input_generation !== sp.input_generation) return null;
   const issues = (sp.archive_preview?.validation?.issues || []).filter((issue) => issue.severity !== "warning");
+  const blockingIssues = ["blocked", "needs_input"].includes(operation.state) ? openBlockingCaptureIssues(sp) : [];
   const requiresJSONProvider = operation.state === "failed" &&
     String(operation.error || "").includes("thoughtflow.ai.conversion_unsupported") &&
     /response_format|text\.format/.test(String(operation.error || ""));
@@ -2722,6 +2782,7 @@ function captureArchiveStatusMessage() {
     kind: "archive_status",
     text: t(requiresJSONProvider ? "capture.archive.state.json_unsupported" : `capture.archive.state.${operation.state}`),
     error: [operation.error, ...issues.map(captureValidationMessage)].filter(Boolean).join("\n"),
+    blockingIssues,
     thoughtId: operation.state === "saved" ? sp.committed_thought_id : operation.state === "draft_saved" ? sp.draft_thought_id : "",
   };
 }

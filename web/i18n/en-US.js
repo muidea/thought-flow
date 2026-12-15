@@ -269,6 +269,8 @@ export const messages = {
   "capture.archive.check_failed": "Validation requires attention",
   "capture.archive.source_content_missing": "The generated document did not preserve enough source material and was not archived. Your input is retained. Ask to archive again; there is no need to repeat existing content.",
   "capture.archive.resolution_reason": "Explain the resolution",
+  "capture.archive.resolve_issue_action": "Mark resolved",
+  "capture.archive.issue_resolved": "Contradiction marked resolved. Send \"Archive\" again to retry.",
   "capture.archive.confirm_inputs": "Save field edits (optional)",
   "capture.archive.save_draft": "Save private draft",
   "capture.archive.recheck": "Generate and check preview",
