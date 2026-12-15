@@ -14,6 +14,7 @@ import (
 
 	"thoughtflow/assets/documentformats"
 	"thoughtflow/internal/pkg/models"
+	"thoughtflow/internal/pkg/objectlocation"
 	"thoughtflow/internal/pkg/workspace"
 )
 
@@ -66,42 +67,13 @@ func (r *Registry) Publish(raw []byte) (DocumentProfile, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return DocumentProfile{}, err
 	}
-	tmp, err := os.CreateTemp(dir, ".profile-*.tmp")
-	if err != nil {
-		return DocumentProfile{}, err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return DocumentProfile{}, err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return DocumentProfile{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		return DocumentProfile{}, err
-	}
-	// Link publishes the complete staged inode without replacing another
-	// publisher's version, including across Registry instances.
-	if err := os.Link(tmpPath, path); err != nil {
+	// PublishFileExclusive preserves inode-atomic exclusive publication on POSIX
+	// filesystems and falls back safely when hard links are unsupported.
+	if err := objectlocation.PublishFileExclusive(path, raw, 0o600, ".profile-*.tmp"); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return DocumentProfile{}, fmt.Errorf("%w: %s@%d", ErrProfileConflict, profile.Ref.ProfileID, profile.Ref.Version)
 		}
 		return DocumentProfile{}, err
-	}
-	directory, err := os.Open(dir)
-	if err != nil {
-		return DocumentProfile{}, err
-	}
-	err = directory.Sync()
-	closeErr := directory.Close()
-	if err != nil {
-		return DocumentProfile{}, err
-	}
-	if closeErr != nil {
-		return DocumentProfile{}, closeErr
 	}
 	r.Reload()
 	return profile, nil

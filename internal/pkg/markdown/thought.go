@@ -101,30 +101,31 @@ func publishThoughtProjection(rootPath string, thought models.Thought, content m
 	if err != nil {
 		return err
 	}
-	tmpPath := fmt.Sprintf("%s.%d.tmp", targetPath, time.Now().UnixNano())
-	if err := writeProjectionSync(tmpPath, renderThought(thought, content, unknownFrontMatter)); err != nil {
-		return err
-	}
-	defer func() {
-		_ = os.Remove(tmpPath)
-	}()
-	var publishErr error
+	rendered := renderThought(thought, content, unknownFrontMatter)
 	if createOnly {
-		publishErr = os.Link(tmpPath, targetPath)
+		if err := objectlocation.PublishFileExclusive(targetPath, rendered, 0o644, filepath.Base(targetPath)+".*.tmp"); err != nil {
+			return err
+		}
 	} else {
-		publishErr = os.Rename(tmpPath, targetPath)
-	}
-	if publishErr != nil {
-		return publishErr
-	}
-	dir, e := os.Open(filepath.Dir(targetPath))
-	if e != nil {
-		return e
-	}
-	e = dir.Sync()
-	dir.Close()
-	if e != nil {
-		return e
+		tmpPath := fmt.Sprintf("%s.%d.tmp", targetPath, time.Now().UnixNano())
+		if err := writeProjectionSync(tmpPath, rendered); err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.Remove(tmpPath)
+		}()
+		if err := os.Rename(tmpPath, targetPath); err != nil {
+			return err
+		}
+		dir, e := os.Open(filepath.Dir(targetPath))
+		if e != nil {
+			return e
+		}
+		e = dir.Sync()
+		dir.Close()
+		if e != nil {
+			return e
+		}
 	}
 	objectlocation.For(rootPath).BumpEpoch()
 	if thought.Document != nil {

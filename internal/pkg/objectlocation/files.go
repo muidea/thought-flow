@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var safeID = regexp.MustCompile(`^[\pL\pN][\pL\pN_.-]{0,159}$`)
@@ -136,6 +138,112 @@ func SyncDir(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+var (
+	linkFile          = os.Link
+	syncExclusiveFile = func(f *os.File) error { return f.Sync() }
+)
+
+type exclusivePathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	exclusivePathLocksMu sync.Mutex
+	exclusivePathLocks   = map[string]*exclusivePathLock{}
+)
+
+func lockExclusiveTargetPath(path string) func() {
+	key := filepath.Clean(path)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	exclusivePathLocksMu.Lock()
+	entry := exclusivePathLocks[key]
+	if entry == nil {
+		entry = &exclusivePathLock{}
+		exclusivePathLocks[key] = entry
+	}
+	entry.refs++
+	exclusivePathLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		exclusivePathLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(exclusivePathLocks, key)
+		}
+		exclusivePathLocksMu.Unlock()
+	}
+}
+
+// PublishFileExclusive writes data to targetPath without overwriting an existing file.
+// It uses a staged temporary file plus hard link on POSIX filesystems and falls back
+// to locked O_CREATE|O_EXCL when hard links are unsupported (e.g. CIFS/SMB nounix mounts).
+func PublishFileExclusive(targetPath string, data []byte, mode os.FileMode, tmpPattern string) error {
+	if mode == 0 {
+		mode = 0o600
+	}
+	if tmpPattern == "" {
+		tmpPattern = ".publish-*.tmp"
+	}
+	dir := filepath.Dir(targetPath)
+	f, err := os.CreateTemp(dir, tmpPattern)
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+
+	err = linkFile(tmpPath, targetPath)
+	if err == nil {
+		return SyncDir(dir)
+	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+
+	_ = os.Remove(tmpPath)
+	unlock := lockExclusiveTargetPath(targetPath)
+	defer unlock()
+
+	dst, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	if err = dst.Chmod(mode); err == nil {
+		_, err = dst.Write(data)
+	}
+	if err == nil {
+		err = syncExclusiveFile(dst)
+	}
+	closeErr = dst.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(targetPath)
+		return err
+	}
+	return SyncDir(dir)
 }
 func FileHash(path string) (string, int64, error) {
 	info, e := os.Lstat(path)

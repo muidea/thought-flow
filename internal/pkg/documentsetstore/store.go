@@ -190,31 +190,13 @@ func (s *Store) immutableBytes(path string, raw []byte, private bool) error {
 	if e = os.MkdirAll(filepath.Dir(target), mode); e != nil {
 		return e
 	}
-	f, e := os.CreateTemp(filepath.Dir(target), ".immutable-")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	if e = f.Chmod(0600); e == nil {
-		_, e = f.Write(raw)
-	}
-	if e == nil {
-		e = f.Sync()
-	}
-	c := f.Close()
-	if e == nil {
-		e = c
-	}
-	if e != nil {
-		return e
-	}
-	if e = os.Link(f.Name(), target); e != nil {
+	if e = objectlocation.PublishFileExclusive(target, raw, 0600, ".immutable-*"); e != nil {
 		if os.IsExist(e) {
 			return s.immutableBytes(path, raw, private)
 		}
 		return e
 	}
-	return objectlocation.SyncDir(filepath.Dir(target))
+	return nil
 }
 func (s *Store) WriteRevision(r ds.Revision) error {
 	if e := valid(r.ID, r.Plan.SetID, r.OperationID); e != nil {

@@ -466,24 +466,12 @@ func (s *Store) PutRecord(id, kind, key string, v any) error {
 	if len(b) > 1024*1024 {
 		return ErrInvalid
 	}
-	// Exclusive creation preserves immutability. tmp+link avoids exposing partial JSON.
+	// Exclusive creation preserves immutability. PublishFileExclusive avoids exposing
+	// partial JSON and falls back cleanly when hard links are unsupported.
 	if e = mkdir(filepath.Dir(p)); e != nil {
 		return e
 	}
-	tmp, e := os.CreateTemp(filepath.Dir(p), ".record-")
-	if e != nil {
-		return e
-	}
-	name := tmp.Name()
-	tmp.Close()
-	defer os.Remove(name)
-	if e = writeSync(name, b); e != nil {
-		return e
-	}
-	if e = os.Link(name, p); e != nil {
-		return e
-	}
-	return syncDir(filepath.Dir(p))
+	return objectlocation.PublishFileExclusive(p, b, 0o600, ".record-*")
 }
 func (s *Store) Report(id, key string) (models.ValidationReport, error) {
 	var r models.ValidationReport
