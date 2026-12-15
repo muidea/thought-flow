@@ -49,8 +49,8 @@
         </section>
         <div class="workspace-sidebar-bottom">
           <div class="workspace-sidebar-links">
-            <a href="#/settings/general" data-workspace-settings><span aria-hidden="true">⚙</span><span data-i18n="workspace_ui.settings">Settings and management</span></a>
-            <a href="#/help"><span aria-hidden="true">?</span><span data-i18n="workspace_ui.help">Help</span></a>
+            <a href="#/settings/general" data-workspace-settings><svg class="tf-menu-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6V3M8 13v1.4M14.4 8H13M3 8H1.6M12.5 3.5l-1 1M4.5 11.5l-1 1M12.5 12.5l-1-1M4.5 4.5l-1-1"/></svg><span data-i18n="workspace_ui.settings">Settings and management</span></a>
+            <a href="#/help"><svg class="tf-menu-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.3 6.2a1.8 1.8 0 0 1 3.4.7c0 1.1-1.7 1.3-1.7 2.4"/><circle cx="8" cy="11.6" r="0.5" fill="currentColor" stroke="none"/></svg><span data-i18n="workspace_ui.help">Help</span></a>
           </div>
           <div class="workspace-sidebar-identity">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7 17h6M10 14v3"/></svg>
@@ -63,8 +63,10 @@
         <header class="tf-header">
           <nav id="workspace-breadcrumb" class="workspace-breadcrumb" aria-label="Breadcrumb"></nav>
           <form id="workspace-search" class="workspace-search" role="search">
+            <svg class="workspace-search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
             <label class="tf-sr-only" for="workspace-search-input" data-i18n="workspace_ui.global_search">Search all content</label>
             <input id="workspace-search-input" type="search" data-i18n-attr="workspace_ui.global_search" data-i18n-attr-target="placeholder" placeholder="Search all content">
+            <kbd class="workspace-kbd" aria-hidden="true">⌘K</kbd>
             <button class="tf-btn" type="submit" data-i18n="search.submit">Search</button>
           </form>
           <div class="tf-header-actions">

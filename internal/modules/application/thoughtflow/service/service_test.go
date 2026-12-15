@@ -250,6 +250,31 @@ func TestHandleWebServesMarkdownParserVendorScript(t *testing.T) {
 	}
 }
 
+func TestHandleWebSetsNoCacheOnAppAssets(t *testing.T) {
+	service := &Service{}
+	cases := []struct {
+		path         string
+		cacheControl string
+	}{
+		{path: "/", cacheControl: "no-cache"},
+		{path: "/styles.css", cacheControl: "no-cache"},
+		{path: "/app.js", cacheControl: "no-cache"},
+		{path: "/assets/thoughtflow.png", cacheControl: "public, max-age=3600"},
+	}
+
+	for _, tc := range cases {
+		res := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		service.handleWeb(context.Background(), res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s status = %d", tc.path, res.Code)
+		}
+		if got := res.Header().Get("Cache-Control"); got != tc.cacheControl {
+			t.Fatalf("%s Cache-Control = %q, want %q", tc.path, got, tc.cacheControl)
+		}
+	}
+}
+
 func TestTimeQueryParsesSearchRangeParameters(t *testing.T) {
 	from, err := timeQuery("2026-06-09T10:30:00+08:00", false)
 	if err != nil {

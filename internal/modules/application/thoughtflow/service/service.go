@@ -352,14 +352,18 @@ func (s *Service) handleWeb(ctx context.Context, res http.ResponseWriter, req *h
 	switch path.Ext(filePath) {
 	case ".css":
 		res.Header().Set("Content-Type", "text/css; charset=utf-8")
+		res.Header().Set("Cache-Control", "no-cache")
 	case ".js":
 		res.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		res.Header().Set("Cache-Control", "no-cache")
 	case ".LICENSE":
 		res.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	case ".png":
 		res.Header().Set("Content-Type", "image/png")
+		res.Header().Set("Cache-Control", "public, max-age=3600")
 	default:
 		res.Header().Set("Content-Type", "text/html; charset=utf-8")
+		res.Header().Set("Cache-Control", "no-cache")
 	}
 	res.WriteHeader(http.StatusOK)
 	_, _ = res.Write(raw)
