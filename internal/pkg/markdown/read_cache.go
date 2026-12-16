@@ -55,6 +55,46 @@ func InvalidateThoughtReadCache(rootPath string, thoughtID string) {
 	thoughtReadCacheForRoot(rootPath).Delete(thoughtID)
 }
 
+func cloneSlice[T any](src []T) []T {
+	if src == nil {
+		return nil
+	}
+	dst := make([]T, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func cloneAny(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneMapAny(typed)
+	case []any:
+		if typed == nil {
+			return nil
+		}
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = cloneAny(item)
+		}
+		return out
+	case []string:
+		return cloneSlice(typed)
+	default:
+		return v
+	}
+}
+
+func cloneMapAny(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
 func cloneThought(src models.Thought) models.Thought {
 	out := src
 	if src.DesignDraft != nil {
@@ -78,39 +118,30 @@ func cloneThought(src models.Thought) models.Thought {
 	}
 	if src.DocumentSources != nil {
 		sources := *src.DocumentSources
-		if src.DocumentSources.Sources != nil {
-			sources.Sources = append([]models.DocumentSource(nil), src.DocumentSources.Sources...)
-		}
+		sources.Sources = cloneSlice(src.DocumentSources.Sources)
 		out.DocumentSources = &sources
 	}
 	if src.DocumentExpectedGeneration != nil {
 		gen := *src.DocumentExpectedGeneration
 		out.DocumentExpectedGeneration = &gen
 	}
-	if src.UserTags != nil {
-		out.UserTags = append([]string(nil), src.UserTags...)
-	}
-	if src.AITags != nil {
-		out.AITags = append([]string(nil), src.AITags...)
-	}
-	if src.TopicIDs != nil {
-		out.TopicIDs = append([]string(nil), src.TopicIDs...)
-	}
-	if src.KeyPoints != nil {
-		out.KeyPoints = append([]string(nil), src.KeyPoints...)
-	}
+	out.UserTags = cloneSlice(src.UserTags)
+	out.AITags = cloneSlice(src.AITags)
+	out.TopicIDs = cloneSlice(src.TopicIDs)
+	out.KeyPoints = cloneSlice(src.KeyPoints)
 	if src.Errors != nil {
-		out.Errors = append([]models.ErrorRef(nil), src.Errors...)
+		errs := make([]models.ErrorRef, len(src.Errors))
+		copy(errs, src.Errors)
+		for i := range errs {
+			if errs[i].Details != nil {
+				errs[i].Details = cloneMapAny(errs[i].Details)
+			}
+		}
+		out.Errors = errs
 	}
-	if src.RelatedThoughtIDs != nil {
-		out.RelatedThoughtIDs = append([]string(nil), src.RelatedThoughtIDs...)
-	}
-	if src.SuggestedTopicIDs != nil {
-		out.SuggestedTopicIDs = append([]string(nil), src.SuggestedTopicIDs...)
-	}
-	if src.URLFollowups != nil {
-		out.URLFollowups = append([]models.URLFollowup(nil), src.URLFollowups...)
-	}
+	out.RelatedThoughtIDs = cloneSlice(src.RelatedThoughtIDs)
+	out.SuggestedTopicIDs = cloneSlice(src.SuggestedTopicIDs)
+	out.URLFollowups = cloneSlice(src.URLFollowups)
 	if src.DocumentProfile != nil {
 		profile := *src.DocumentProfile
 		out.DocumentProfile = &profile

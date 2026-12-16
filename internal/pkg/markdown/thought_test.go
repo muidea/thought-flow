@@ -1,9 +1,12 @@
 package markdown
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -505,5 +508,84 @@ func TestReadThoughtCacheIsolatesCopiesAndDetectsExternalEditsAndSymlinks(t *tes
 	}
 	if _, _, err := ReadThought(root, id); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("expected symlink permission error, got %v", err)
+	}
+}
+
+func TestReadThoughtCachePreservesNilVsEmptySlicesAndJSONParity(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC().Add(-time.Second)
+	id := "20261216-120100-parity"
+	thought := models.Thought{
+		ID:        id,
+		Type:      models.ThoughtTypeText,
+		Source:    "capture",
+		UserTitle: "Parity Draft",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := WriteThought(root, thought, models.ThoughtContent{Original: "orig", AINotes: "draft body"}); err != nil {
+		t.Fatalf("WriteThought() error = %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	first, firstContent, err := ReadThought(root, id)
+	if err != nil {
+		t.Fatalf("first ReadThought() error = %v", err)
+	}
+	second, secondContent, err := ReadThought(root, id)
+	if err != nil {
+		t.Fatalf("second ReadThought() error = %v", err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("cached ReadThought mismatch:\nfirst = %#v\nsecond = %#v", first, second)
+	}
+	if !reflect.DeepEqual(firstContent, secondContent) {
+		t.Fatalf("cached content mismatch:\nfirst = %#v\nsecond = %#v", firstContent, secondContent)
+	}
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("json.Marshal(first) error = %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("json.Marshal(second) error = %v", err)
+	}
+	if !bytes.Equal(firstJSON, secondJSON) {
+		t.Fatalf("JSON bytes differ between miss and cache hit:\nmiss: %s\nhit:  %s", firstJSON, secondJSON)
+	}
+
+	// Verify cloneThought preserves nil vs empty slices and deep-clones ErrorRef.Details.
+	src := models.Thought{
+		ID:       id,
+		UserTags: []string{},
+		AITags:   nil,
+		Errors: []models.ErrorRef{
+			{
+				Code:       "warn",
+				Message:    "details check",
+				OccurredAt: now,
+				Details:    map[string]any{"k": "v", "nested": map[string]any{"n": "keep"}},
+			},
+		},
+	}
+	cloned := cloneThought(src)
+	if cloned.UserTags == nil || len(cloned.UserTags) != 0 {
+		t.Fatalf("UserTags empty slice became %#v", cloned.UserTags)
+	}
+	if cloned.AITags != nil {
+		t.Fatalf("AITags nil slice became %#v", cloned.AITags)
+	}
+	srcJSON, _ := json.Marshal(src)
+	clonedJSON, _ := json.Marshal(cloned)
+	if !bytes.Equal(srcJSON, clonedJSON) {
+		t.Fatalf("cloneThought JSON mismatch:\nsrc:    %s\ncloned: %s", srcJSON, clonedJSON)
+	}
+	cloned.Errors[0].Details["k"] = "mutated"
+	cloned.Errors[0].Details["nested"].(map[string]any)["n"] = "mutated"
+	if src.Errors[0].Details["k"] != "v" {
+		t.Fatalf("cached ErrorRef.Details mutated: %#v", src.Errors[0].Details)
+	}
+	if src.Errors[0].Details["nested"].(map[string]any)["n"] != "keep" {
+		t.Fatalf("cached nested ErrorRef.Details mutated: %#v", src.Errors[0].Details)
 	}
 }
