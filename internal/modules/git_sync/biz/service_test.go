@@ -193,6 +193,40 @@ func TestRuntimeStatusReportsDisabledGit(t *testing.T) {
 	}
 }
 
+func TestRuntimeStatusCachesProbeAndInvalidatesOnEnqueue(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git is unavailable: %v", err)
+	}
+	root := t.TempDir()
+	runGitForTest(t, root, "init")
+	runGitForTest(t, root, "config", "user.name", "ThoughtFlow Test")
+	runGitForTest(t, root, "config", "user.email", "thoughtflow-test@example.test")
+
+	service := NewService(&models.Workspace{ID: "local", RootPath: root}, nil, nil, nil, true, time.Hour)
+	first := service.RuntimeStatus(context.Background())
+	if first.Status != "ready" || first.Dirty {
+		t.Fatalf("first status = %#v", first)
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "thoughts", "2026", "12"), 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	thoughtRel := filepath.ToSlash(filepath.Join("thoughts", "2026", "12", "note.md"))
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(thoughtRel)), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	cached := service.RuntimeStatus(context.Background())
+	if cached.Dirty {
+		t.Fatalf("expected cached RuntimeStatus to skip re-probe within TTL, got %#v", cached)
+	}
+
+	service.EnqueueChangeSet([]string{thoughtRel}, "update", nil)
+	refreshed := service.RuntimeStatus(context.Background())
+	if !refreshed.Dirty || refreshed.Status != "pending" {
+		t.Fatalf("expected invalidated RuntimeStatus after enqueue, got %#v", refreshed)
+	}
+}
+
 // TestEnsureRepositoryInitsLocalRepoWhenNestedUnderParentRepo locks
 // in the fix for the audit failure where the workspace sat inside an
 // ancestor git repo (the thought-flow checkout itself) whose

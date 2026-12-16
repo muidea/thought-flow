@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,5 +428,82 @@ func TestThoughtDocumentProfileRoundTrip(t *testing.T) {
 	parsed, _ := ParseThought(raw)
 	if parsed.DocumentProfile == nil || *parsed.DocumentProfile != *thought.DocumentProfile {
 		t.Fatalf("document profile = %+v", parsed.DocumentProfile)
+	}
+}
+
+func TestReadThoughtCacheIsolatesCopiesAndDetectsExternalEditsAndSymlinks(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC().Add(-time.Second)
+	id := "20261216-120000-cache"
+	thought := models.Thought{
+		ID:        id,
+		Type:      models.ThoughtTypeText,
+		Source:    "capture",
+		UserTitle: "Initial",
+		UserTags:  []string{"alpha"},
+		CreatedAt: now,
+		UpdatedAt: now,
+		DocumentProfile: &models.DocumentProfileRef{
+			Family:    models.DocumentFamilyNote,
+			ProfileID: "builtin.note",
+			Version:   1,
+		},
+	}
+	if err := WriteThought(root, thought, models.ThoughtContent{Original: "orig", AINotes: "notes"}); err != nil {
+		t.Fatalf("WriteThought() error = %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	first, firstContent, err := ReadThought(root, id)
+	if err != nil {
+		t.Fatalf("first ReadThought() error = %v", err)
+	}
+	first.UserTags[0] = "mutated"
+	first.DocumentProfile.ProfileID = "mutated"
+	firstContent.AINotes = "mutated"
+
+	second, secondContent, err := ReadThought(root, id)
+	if err != nil {
+		t.Fatalf("second ReadThought() error = %v", err)
+	}
+	if len(second.UserTags) != 1 || second.UserTags[0] != "alpha" {
+		t.Fatalf("cached UserTags mutated: %#v", second.UserTags)
+	}
+	if second.DocumentProfile == nil || second.DocumentProfile.ProfileID != "builtin.note" {
+		t.Fatalf("cached DocumentProfile mutated: %+v", second.DocumentProfile)
+	}
+	if strings.TrimSpace(secondContent.AINotes) != "notes" {
+		t.Fatalf("cached content mutated: %q", secondContent.AINotes)
+	}
+
+	// External modification must bypass cached projection immediately.
+	target := filepath.Join(root, filepath.FromSlash(second.Path))
+	edited := second
+	edited.UserTitle = "Externally Edited"
+	time.Sleep(40 * time.Millisecond)
+	if err := os.WriteFile(target, RenderThought(edited, models.ThoughtContent{Original: "orig", AINotes: "externally edited"}), 0o644); err != nil {
+		t.Fatalf("WriteFile(external) error = %v", err)
+	}
+	third, thirdContent, err := ReadThought(root, id)
+	if err != nil {
+		t.Fatalf("third ReadThought() error = %v", err)
+	}
+	if third.UserTitle != "Externally Edited" || strings.TrimSpace(thirdContent.AINotes) != "externally edited" {
+		t.Fatalf("external edit returned stale cache: thought=%+v content=%+v", third, thirdContent)
+	}
+
+	// Replacing file with a symlink inside workspace must fail closed even when cache exists.
+	outside := filepath.Join(t.TempDir(), "escape.md")
+	if err := os.WriteFile(outside, []byte("---\nid: "+id+"\n---\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(outside) error = %v", err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("Remove(target) error = %v", err)
+	}
+	if err := os.Symlink(outside, target); err != nil {
+		t.Fatalf("Symlink(target) error = %v", err)
+	}
+	if _, _, err := ReadThought(root, id); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected symlink permission error, got %v", err)
 	}
 }

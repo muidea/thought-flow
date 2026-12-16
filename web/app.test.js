@@ -418,6 +418,7 @@ function loadAppFunctionsWith(opts = {}) {
     fetch: opts.fetch || (async () => ({ ok: true, json: async () => ({ data: null }) })),
     EventSource: opts.EventSource || function EventSource() {},
     BroadcastChannel: opts.BroadcastChannel,
+    ...(opts.Date ? { Date: opts.Date } : {}),
     console,
   };
   const result = vm.runInNewContext(
@@ -1678,6 +1679,64 @@ test("applyRoute refreshes the target page data when navigation enters search", 
   assert.equal(dom.store["search-query"], "rg");
   assert.ok(calls.some((url) => url.startsWith("/api/search?")));
   assert.match(dom.store["search-results_innerHTML"], /empty\.no_matching/);
+});
+
+test("applyRoute throttles repeated /api/system/status requests on overview within cooldown", async () => {
+  const dom = makeDomStub();
+  for (const id of [
+    "system-status", "dashboard-workspace", "dashboard-llm", "dashboard-embedding",
+    "dashboard-git", "dashboard-search", "dashboard-alert", "settings-drawer-degraded",
+    "settings-drawer", "workspace-home-content", "dashboard-capture-sessions",
+  ]) {
+    dom.nodes[id] = makeElementStub("div");
+  }
+  const calls = [];
+  let nowMs = 1_700_000_000_000;
+  function FakeDate(...args) {
+    return args.length ? new Date(...args) : new Date(nowMs);
+  }
+  FakeDate.now = () => nowMs;
+  FakeDate.UTC = Date.UTC;
+  FakeDate.parse = Date.parse;
+
+  const app = loadAppFunctionsWith({
+    dom,
+    exposeState: true,
+    Date: FakeDate,
+    fetch: async (url) => {
+      const s = String(url);
+      calls.push(s);
+      if (s === "/api/system/status") {
+        return { ok: true, json: async () => ({ data: { status: "ready", workspace: { id: "local", status: "ready" } } }) };
+      }
+      if (s.startsWith("/api/content-library")) {
+        return { ok: true, json: async () => ({ data: { items: [], counts: { content: 0, sets: 0, notes: 0, drafts: 0 }, total: 0, page: 1, page_size: 6 } }) };
+      }
+      if (s === "/api/capture/sessions") {
+        return { ok: true, json: async () => ({ data: { summaries: [] } }) };
+      }
+      return { ok: true, json: async () => ({ data: {} }) };
+    },
+  });
+
+  await app.applyRoute("#/overview");
+  assert.equal(calls.filter((u) => u === "/api/system/status").length, 1);
+
+  calls.length = 0;
+  nowMs += 5000;
+  await app.applyRoute("#/overview");
+  assert.equal(calls.filter((u) => u === "/api/system/status").length, 0);
+  assert.equal(calls.filter((u) => u.startsWith("/api/content-library")).length, 1);
+
+  calls.length = 0;
+  nowMs += 31000;
+  await app.applyRoute("#/overview");
+  assert.equal(calls.filter((u) => u === "/api/system/status").length, 1);
+
+  calls.length = 0;
+  nowMs += 1000;
+  await app.applyRoute("#/settings/general");
+  assert.equal(calls.filter((u) => u === "/api/system/status").length, 1);
 });
 
 test("persistSources writes through the backend and clears browser storage", async () => {

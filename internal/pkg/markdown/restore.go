@@ -47,6 +47,7 @@ func RestoreThought(ctx context.Context, root, id string, req RestoreRequest) (m
 	defer r.Namespace.Unlock()
 	unlock := r.LockObject(id)
 	defer unlock()
+	InvalidateThoughtReadCache(root, id)
 	l, e := r.Lookup(id)
 	if e != nil {
 		return l, e
@@ -111,6 +112,7 @@ func RestoreThought(ctx context.Context, root, id string, req RestoreRequest) (m
 	if e = resumeRestore(root, &state); e != nil {
 		return l, e
 	}
+	InvalidateThoughtReadCache(root, id)
 	return r.Lookup(id)
 }
 func resumeRestore(root string, state *restoreState) error {

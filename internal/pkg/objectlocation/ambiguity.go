@@ -52,7 +52,10 @@ func (r *Registry) markAmbiguous(id string, candidates []models.ObjectLocation) 
 		current.Generation++
 	}
 	current.Lifecycle = "ambiguous"
-	return WriteJSON(r.Root, RecordPath(id), current, false)
+	r.lookupCache.Delete(id)
+	err = WriteJSON(r.Root, RecordPath(id), current, false)
+	r.lookupCache.Delete(id)
+	return err
 }
 
 // Validate against preserved metadata without publishing an active record or

@@ -31,20 +31,25 @@ type Service struct {
 	enabled    bool
 	debounce   time.Duration
 
-	flushMu      sync.Mutex
-	inflight     *models.GitChangeSet
-	retryDelay   time.Duration
-	closed       bool
-	pendingError string
-	commitMu     sync.Mutex
-	mu           sync.Mutex
-	pending      map[string]struct{}
-	resourceIDs  map[string]struct{}
-	reasons      map[string]struct{}
-	changeSetID  string
-	createdAt    time.Time
-	debounceTo   time.Time
-	timer        *time.Timer
+	flushMu        sync.Mutex
+	inflight       *models.GitChangeSet
+	retryDelay     time.Duration
+	closed         bool
+	pendingError   string
+	commitMu       sync.Mutex
+	statusProbeMu  sync.Mutex
+	statusCacheMu  sync.Mutex
+	statusCacheTTL time.Duration
+	statusCacheGen uint64
+	statusCache    *gitProbeSnapshot
+	mu             sync.Mutex
+	pending        map[string]struct{}
+	resourceIDs    map[string]struct{}
+	reasons        map[string]struct{}
+	changeSetID    string
+	createdAt      time.Time
+	debounceTo     time.Time
+	timer          *time.Timer
 }
 
 func NewService(workspace *models.Workspace, jobs *jobstore.Store, eventHub event.Hub, background task.BackgroundRoutine, enabled bool, debounce time.Duration) *Service {
@@ -90,12 +95,14 @@ func (s *Service) EnqueueChangeSet(paths []string, reason string, resourceIDs []
 	}
 	now := time.Now().UTC()
 	s.mu.Lock()
+	added := false
 	for _, path := range paths {
 		path, ok := normalizedCommitPath(path)
 		if !ok || s.isRuntimeCommitPath(path) {
 			continue
 		}
 		s.pending[path] = struct{}{}
+		added = true
 	}
 	for _, id := range resourceIDs {
 		if strings.TrimSpace(id) != "" {
@@ -127,6 +134,9 @@ func (s *Service) EnqueueChangeSet(paths []string, reason string, resourceIDs []
 	changeSet := s.pendingChangeSetLocked()
 	s.persistPendingLocked()
 	s.mu.Unlock()
+	if added {
+		s.invalidateStatusCache()
+	}
 	return changeSet
 }
 
@@ -384,6 +394,7 @@ func (s *Service) Commit(ctx context.Context, paths []string, resourceIDs []stri
 	}
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
+	defer s.invalidateStatusCache()
 	if err := s.ensureRepository(ctx); err != nil {
 		return models.GitCommitRecord{}, err
 	}
@@ -515,6 +526,44 @@ func (s *Service) RecentCommits(ctx context.Context, relativePath string, resour
 	return records
 }
 
+const defaultGitStatusCacheTTL = 30 * time.Second
+
+type gitProbeSnapshot struct {
+	checkedAt          time.Time
+	gitPathErr         string
+	repository         bool
+	identityConfigured bool
+	dirty              bool
+	complete           bool
+}
+
+func (s *Service) cacheTTL() time.Duration {
+	if s != nil && s.statusCacheTTL > 0 {
+		return s.statusCacheTTL
+	}
+	return defaultGitStatusCacheTTL
+}
+
+func (s *Service) invalidateStatusCache() {
+	if s == nil {
+		return
+	}
+	s.statusCacheMu.Lock()
+	s.statusCacheGen++
+	s.statusCache = nil
+	s.statusCacheMu.Unlock()
+}
+
+func (s *Service) cachedProbe(now time.Time) (gitProbeSnapshot, bool) {
+	ttl := s.cacheTTL()
+	s.statusCacheMu.Lock()
+	defer s.statusCacheMu.Unlock()
+	if s.statusCache == nil || now.Sub(s.statusCache.checkedAt) >= ttl {
+		return gitProbeSnapshot{}, false
+	}
+	return *s.statusCache, true
+}
+
 func (s *Service) RuntimeStatus(ctx context.Context) models.GitRuntimeStatus {
 	status := models.GitRuntimeStatus{Status: "disabled"}
 	if s == nil || s.workspace == nil {
@@ -526,23 +575,35 @@ func (s *Service) RuntimeStatus(ctx context.Context) models.GitRuntimeStatus {
 	if !s.enabled {
 		return status
 	}
-	if _, err := exec.LookPath("git"); err != nil {
+	now := time.Now()
+	probe, ok := s.cachedProbe(now)
+	if !ok {
+		s.statusProbeMu.Lock()
+		now = time.Now()
+		probe, ok = s.cachedProbe(now)
+		if !ok {
+			s.statusCacheMu.Lock()
+			gen := s.statusCacheGen
+			s.statusCacheMu.Unlock()
+			probe = probeGitRuntime(ctx, s.workspace.RootPath)
+			if probe.complete && (ctx == nil || ctx.Err() == nil) {
+				s.statusCacheMu.Lock()
+				if s.statusCacheGen == gen {
+					s.statusCache = &probe
+				}
+				s.statusCacheMu.Unlock()
+			}
+		}
+		s.statusProbeMu.Unlock()
+	}
+	if probe.gitPathErr != "" {
 		status.Status = "degraded"
-		status.Error = err.Error()
+		status.Error = probe.gitPathErr
 		return status
 	}
-	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	status.Repository = gitCommandOK(gitCtx, s.workspace.RootPath, "rev-parse", "--is-inside-work-tree")
-	nameOK := gitCommandOK(gitCtx, s.workspace.RootPath, "config", "--get", "user.name")
-	emailOK := gitCommandOK(gitCtx, s.workspace.RootPath, "config", "--get", "user.email")
-	status.IdentityConfigured = nameOK && emailOK
-	if status.Repository {
-		raw, err := outputGit(gitCtx, "-C", s.workspace.RootPath, "status", "--porcelain")
-		if err == nil {
-			status.Dirty = strings.TrimSpace(string(raw)) != ""
-		}
-	}
+	status.Repository = probe.repository
+	status.IdentityConfigured = probe.identityConfigured
+	status.Dirty = probe.dirty
 	if !status.IdentityConfigured {
 		status.Status = "degraded"
 		status.Error = "git user.name and user.email are required for commits"
@@ -565,6 +626,64 @@ func (s *Service) RuntimeStatus(ctx context.Context) models.GitRuntimeStatus {
 		status.Error = "persist pending changes: " + pendingError
 	}
 	return status
+}
+
+func probeGitRuntime(ctx context.Context, rootPath string) gitProbeSnapshot {
+	snapshot := gitProbeSnapshot{checkedAt: time.Now()}
+	if _, err := exec.LookPath("git"); err != nil {
+		snapshot.gitPathErr = err.Error()
+		snapshot.complete = true
+		return snapshot
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		snapshot.repository = gitCommandOK(gitCtx, rootPath, "rev-parse", "--is-inside-work-tree")
+	}()
+	go func() {
+		defer wg.Done()
+		snapshot.identityConfigured = gitConfigIdentity(gitCtx, rootPath)
+	}()
+	wg.Wait()
+	complete := gitCtx.Err() == nil
+	if snapshot.repository {
+		raw, err := outputGit(gitCtx, "-C", rootPath, "status", "--porcelain")
+		if err == nil {
+			snapshot.dirty = strings.TrimSpace(string(raw)) != ""
+		} else {
+			complete = false
+		}
+	}
+	snapshot.complete = complete && gitCtx.Err() == nil
+	snapshot.checkedAt = time.Now()
+	return snapshot
+}
+
+func gitConfigIdentity(ctx context.Context, rootPath string) bool {
+	raw, err := outputGit(ctx, "-C", rootPath, "config", "--get-regexp", `^user\.(name|email)$`)
+	if err != nil {
+		return false
+	}
+	var hasName, hasEmail bool
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok || strings.TrimSpace(val) == "" {
+			continue
+		}
+		switch key {
+		case "user.name":
+			hasName = true
+		case "user.email":
+			hasEmail = true
+		}
+	}
+	return hasName && hasEmail
 }
 
 func gitCommandOK(ctx context.Context, rootPath string, args ...string) bool {
@@ -603,7 +722,11 @@ func (s *Service) ensureRepository(ctx context.Context) error {
 			return nil
 		}
 	}
-	return runGit(ctx, "-C", s.workspace.RootPath, "init")
+	err := runGit(ctx, "-C", s.workspace.RootPath, "init")
+	if err == nil {
+		s.invalidateStatusCache()
+	}
+	return err
 }
 
 func runGit(ctx context.Context, args ...string) error {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"thoughtflow/internal/pkg/contentreference"
 	"time"
 
@@ -329,30 +330,65 @@ func (s *Store) all(ctx context.Context) ([]Item, error) {
 	local := *s
 	local.cachedRuns = &runs
 	s = &local
-	ids, e := markdown.ListThoughtIDs(s.Root)
+	activeLocs, e := objectlocation.For(s.Root).ListActive(ctx)
 	if e != nil {
 		return nil, e
 	}
-	notes := []models.Thought{}
-	setIDs := map[string]bool{}
-	locations := map[string]models.ObjectLocation{}
-	for _, id := range ids {
+	type readResult struct {
+		thought models.Thought
+		err     error
+	}
+	results := make([]readResult, len(activeLocs))
+	if len(activeLocs) == 1 {
 		if e = ctx.Err(); e != nil {
 			return nil, e
 		}
-		t, _, err := markdown.ReadThought(s.Root, id)
-		if err != nil {
-			return nil, err
+		t, _, err := markdown.ReadThought(s.Root, activeLocs[0].ObjectID)
+		results[0] = readResult{thought: t, err: err}
+	} else if len(activeLocs) > 1 {
+		workers := 6
+		if len(activeLocs) < workers {
+			workers = len(activeLocs)
 		}
+		jobs := make(chan int, len(activeLocs))
+		for i := range activeLocs {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					t, _, err := markdown.ReadThought(s.Root, activeLocs[idx].ObjectID)
+					results[idx] = readResult{thought: t, err: err}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	notes := make([]models.Thought, 0, len(activeLocs))
+	setIDs := map[string]bool{}
+	locations := make(map[string]models.ObjectLocation, len(activeLocs))
+	for i, l := range activeLocs {
+		if e = ctx.Err(); e != nil {
+			return nil, e
+		}
+		if results[i].err != nil {
+			return nil, results[i].err
+		}
+		t := results[i].thought
 		notes = append(notes, t)
 		if t.DesignDraft != nil {
 			setIDs[t.DesignDraft.SetID] = true
 		}
-		if l, err := objectlocation.For(s.Root).Lookup(id); err == nil {
-			locations[id] = l
-			if l.ManagedSetID != "" {
-				setIDs[l.ManagedSetID] = true
-			}
+		locations[l.ObjectID] = l
+		if l.ManagedSetID != "" {
+			setIDs[l.ManagedSetID] = true
 		}
 	}
 	for _, r := range runs {

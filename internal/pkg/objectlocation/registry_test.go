@@ -415,3 +415,65 @@ func TestMigrationCopyAllowsWritesAndRevalidatesBeforeCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupCacheReturnsIsolatedCopyAndInvalidatesOnDiskChangeOrEpoch(t *testing.T) {
+	root, r := setup(t)
+	id := "20261216-lookup-cache"
+	note(t, root, id, "")
+
+	time.Sleep(40 * time.Millisecond)
+
+	first, err := r.Lookup(id)
+	if err != nil {
+		t.Fatalf("first Lookup() error = %v", err)
+	}
+	if first.GlobalSearch != "inherit" {
+		t.Fatalf("GlobalSearch = %q, want inherit", first.GlobalSearch)
+	}
+	if first.ResourceBindingsRef != nil {
+		first.ResourceBindingsRef.Hash = "mutated"
+	} else {
+		first.GlobalSearch = "mutated"
+	}
+
+	second, err := r.Lookup(id)
+	if err != nil {
+		t.Fatalf("second Lookup() error = %v", err)
+	}
+	if second.GlobalSearch != "inherit" {
+		t.Fatalf("cache was mutated via returned value: %+v", second)
+	}
+
+	// Mutate record externally via Updated generation & GlobalSearch to trigger Lstat change.
+	updated := second
+	updated.GlobalSearch = "exclude"
+	updated.Generation++
+	time.Sleep(40 * time.Millisecond)
+	if err := objectlocation.WriteJSON(root, objectlocation.RecordPath(id), updated, false); err != nil {
+		t.Fatalf("WriteJSON() error = %v", err)
+	}
+
+	third, err := r.Lookup(id)
+	if err != nil {
+		t.Fatalf("third Lookup() error = %v", err)
+	}
+	if third.GlobalSearch != "exclude" || third.Generation != updated.Generation {
+		t.Fatalf("external record update bypassed cache expected; got %+v", third)
+	}
+
+	// Verify BumpEpoch also invalidates cached entries.
+	updated2 := third
+	updated2.GlobalSearch = "include"
+	updated2.Generation++
+	if err := objectlocation.WriteJSON(root, objectlocation.RecordPath(id), updated2, false); err != nil {
+		t.Fatalf("WriteJSON(2) error = %v", err)
+	}
+	r.BumpEpoch()
+	fourth, err := r.Lookup(id)
+	if err != nil {
+		t.Fatalf("fourth Lookup() error = %v", err)
+	}
+	if fourth.GlobalSearch != "include" || fourth.Generation != updated2.Generation {
+		t.Fatalf("BumpEpoch did not invalidate lookupCache: got %+v", fourth)
+	}
+}

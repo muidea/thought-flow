@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -599,16 +600,46 @@ func listThoughts(rootPath string) ([]models.Thought, error) {
 	if err != nil {
 		return nil, err
 	}
-	thoughts := []models.Thought{}
-	for _, id := range ids {
-		thought, _, e := markdown.ReadThought(rootPath, id)
-		if errors.Is(e, os.ErrNotExist) {
+	type readResult struct {
+		thought models.Thought
+		err     error
+	}
+	results := make([]readResult, len(ids))
+	if len(ids) == 1 {
+		t, _, e := markdown.ReadThought(rootPath, ids[0])
+		results[0] = readResult{thought: t, err: e}
+	} else if len(ids) > 1 {
+		workers := 6
+		if len(ids) < workers {
+			workers = len(ids)
+		}
+		jobs := make(chan int, len(ids))
+		for i := range ids {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					t, _, e := markdown.ReadThought(rootPath, ids[idx])
+					results[idx] = readResult{thought: t, err: e}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	thoughts := make([]models.Thought, 0, len(ids))
+	for _, res := range results {
+		if errors.Is(res.err, os.ErrNotExist) {
 			continue
 		}
-		if e != nil {
-			return nil, e
+		if res.err != nil {
+			return nil, res.err
 		}
-		thoughts = append(thoughts, thought)
+		thoughts = append(thoughts, res.thought)
 	}
 	sort.Slice(thoughts, func(i, j int) bool {
 		if !thoughts[i].UpdatedAt.Equal(thoughts[j].UpdatedAt) {

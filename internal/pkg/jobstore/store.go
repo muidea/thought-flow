@@ -13,9 +13,13 @@ import (
 	"thoughtflow/internal/pkg/models"
 )
 
+const writableProbeCacheTTL = 15 * time.Second
+
 type Store struct {
-	rootPath string
-	mu       *sync.RWMutex
+	rootPath       string
+	mu             *sync.RWMutex
+	probeMu        sync.Mutex
+	lastWritableAt time.Time
 }
 
 var storeLocks sync.Map
@@ -33,6 +37,16 @@ func (s *Store) RuntimeStatus() models.BackgroundRuntimeStatus {
 		return status
 	}
 	status.JobsPath = s.rootPath
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if !s.lastWritableAt.IsZero() && time.Since(s.lastWritableAt) < writableProbeCacheTTL {
+		if info, err := os.Stat(s.rootPath); err == nil && info.IsDir() && info.Mode().Perm()&0o200 != 0 {
+			status.Writable = true
+			status.Status = "ready"
+			return status
+		}
+		s.lastWritableAt = time.Time{}
+	}
 	if err := os.MkdirAll(s.rootPath, 0o755); err != nil {
 		status.Error = err.Error()
 		return status
@@ -45,6 +59,7 @@ func (s *Store) RuntimeStatus() models.BackgroundRuntimeStatus {
 	tmpPath := tmp.Name()
 	_ = tmp.Close()
 	_ = os.Remove(tmpPath)
+	s.lastWritableAt = time.Now()
 	status.Writable = true
 	status.Status = "ready"
 	return status

@@ -371,13 +371,15 @@ async function refreshRouteData(route, options = {}) {
   if (!route || !route.page) return;
   const bootPromises = options.bootPromises || {};
   switch (route.page) {
-    case "dashboard":
+    case "dashboard": {
+      const statusTask = bootPromises.status || (shouldRefreshDashboardStatus() ? loadStatus() : Promise.resolve());
       await Promise.all([
-        bootPromises.status || loadStatus(),
+        statusTask,
         libraryUI().home($("#workspace-home-content")),
         bootPromises.sessions || loadDashboardSessions(),
       ]);
       break;
+    }
     case "capture":
       renderCaptureConversation();
       if (options.force && typeof rehydrateActiveScratchpad === "function") {
@@ -1438,10 +1440,18 @@ async function loadPrivacyReport() {
   } catch (_) { node.textContent = t("privacy.failed"); }
 }
 
+const STATUS_REFRESH_COOLDOWN_MS = 30000;
+let lastStatusLoadedAt = 0;
+
+function shouldRefreshDashboardStatus() {
+  return !state.status || Date.now() - lastStatusLoadedAt >= STATUS_REFRESH_COOLDOWN_MS;
+}
+
 async function loadStatus() {
   try {
     const status = await api("/api/system/status");
     state.status = status;
+    lastStatusLoadedAt = Date.now();
     renderWorkspaceSidebar();
     const statusText = `${status.workspace.id} / ${status.status}`;
     $("#system-status").textContent = statusText;
@@ -5679,6 +5689,11 @@ function bind() {
     // The drawer hosts language switching, models, sync, index, and the
     // event stream — the same content used to live on a top-level page.
     openSettingsDrawer("settings-drawer", "settings-drawer-general");
+  });
+  $(".workspace-health")?.addEventListener("toggle", (event) => {
+    if (event.currentTarget?.open) {
+      loadStatus().catch(() => {});
+    }
   });
   tOnLocaleChange(() => {
     syncLanguageSwitcher();

@@ -97,6 +97,7 @@ func publishThoughtProjection(rootPath string, thought models.Thought, content m
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
 	}
+	InvalidateThoughtReadCache(rootPath, thought.ID)
 	unknownFrontMatter, err := readUnknownFrontMatter(targetPath)
 	if err != nil {
 		return err
@@ -128,6 +129,7 @@ func publishThoughtProjection(rootPath string, thought models.Thought, content m
 		}
 	}
 	objectlocation.For(rootPath).BumpEpoch()
+	InvalidateThoughtReadCache(rootPath, thought.ID)
 	if thought.Document != nil {
 		return documentflow.For(rootPath).ProjectionCommittedLocked(thought.ID, thought.Document.RevisionID)
 	}
@@ -177,12 +179,17 @@ func CleanupOrphanThoughtTempFiles(thoughtsPath string) error {
 func ReadThought(rootPath string, thoughtID string) (models.Thought, models.ThoughtContent, error) {
 	flow := documentflow.For(rootPath)
 	unlock := flow.Store.Lock(thoughtID)
-	thought, content, err := readThoughtLocked(rootPath, thoughtID)
+	if thought, content, ok := lookupThoughtReadCache(rootPath, thoughtID); ok {
+		unlock()
+		return thought, content, nil
+	}
+	thought, content, location, recovered, err := readThoughtLockedWithLocation(rootPath, thoughtID)
+	if err == nil && !recovered {
+		storeThoughtReadCache(rootPath, thoughtID, location, thought, content)
+	}
 	unlock()
-	if err == nil {
-		if l, e := objectlocation.For(rootPath).Lookup(thoughtID); e == nil && l.Lifecycle == "reserved" {
-			err = objectlocation.For(rootPath).Activate(thoughtID)
-		}
+	if err == nil && location.Lifecycle == "reserved" {
+		err = objectlocation.For(rootPath).Activate(thoughtID)
 	}
 	return thought, content, err
 }
@@ -193,7 +200,10 @@ func UpdateThought(rootPath, thoughtID string, update func(*models.Thought, *mod
 	flow := documentflow.For(rootPath)
 	unlock := flow.Store.Lock(thoughtID)
 	defer unlock()
-	return updateThoughtLocked(rootPath, thoughtID, update)
+	InvalidateThoughtReadCache(rootPath, thoughtID)
+	err := updateThoughtLocked(rootPath, thoughtID, update)
+	InvalidateThoughtReadCache(rootPath, thoughtID)
+	return err
 }
 func updateThoughtLocked(rootPath, thoughtID string, update func(*models.Thought, *models.ThoughtContent) error) error {
 	flow := documentflow.For(rootPath)
@@ -214,14 +224,21 @@ func updateThoughtLocked(rootPath, thoughtID string, update func(*models.Thought
 }
 
 func readThoughtLocked(rootPath, thoughtID string) (models.Thought, models.ThoughtContent, error) {
+	thought, content, _, _, err := readThoughtLockedWithLocation(rootPath, thoughtID)
+	return thought, content, err
+}
+
+func readThoughtLockedWithLocation(rootPath, thoughtID string) (models.Thought, models.ThoughtContent, models.ObjectLocation, bool, error) {
 	flow := documentflow.For(rootPath)
-	raw, err := ReadThoughtRawUnderLease(rootPath, thoughtID)
-	location, locationErr := objectlocation.For(rootPath).Lookup(thoughtID)
-	if locationErr != nil {
-		return models.Thought{}, models.ThoughtContent{}, locationErr
+	raw, location, err := readThoughtRawAndLocationUnderLease(rootPath, thoughtID)
+	if err != nil && !os.IsNotExist(err) {
+		return models.Thought{}, models.ThoughtContent{}, location, false, err
+	}
+	if location.ObjectID == "" {
+		return models.Thought{}, models.ThoughtContent{}, location, false, err
 	}
 	if location.DeletedAt != nil {
-		return models.Thought{}, models.ThoughtContent{}, os.ErrNotExist
+		return models.Thought{}, models.ThoughtContent{}, location, false, os.ErrNotExist
 	}
 	relPath := location.Placement.ThoughtPath
 	var thought models.Thought
@@ -229,29 +246,27 @@ func readThoughtLocked(rootPath, thoughtID string) (models.Thought, models.Thoug
 	if os.IsNotExist(err) {
 		h, headErr := flow.Store.ActiveHead(thoughtID)
 		if headErr != nil {
-			return thought, content, headErr
+			return thought, content, location, false, headErr
 		}
 		if !h.PendingProjection {
-			return thought, content, err
+			return thought, content, location, false, err
 		}
 		d, e := flow.Store.Revision(thoughtID, h.WorkingRevisionID)
 		if e != nil {
-			return thought, content, e
+			return thought, content, location, false, e
 		}
 		if d.Projection == nil {
-			return thought, content, documentflow.ErrUnavailable
+			return thought, content, location, false, documentflow.ErrUnavailable
 		}
 		thought, content = d.Projection.Thought, d.Projection.Content
-	} else if err != nil {
-		return thought, content, err
 	} else {
 		if err = validateThoughtEncoding(raw); err != nil {
-			return thought, content, err
+			return thought, content, location, false, err
 		}
 		thought, content = ParseThought(raw)
 	}
 	if thought.ID != "" && thought.ID != thoughtID {
-		return models.Thought{}, models.ThoughtContent{}, fmt.Errorf("%w: Markdown identity does not match its path", documentstore.ErrInvalid)
+		return models.Thought{}, models.ThoughtContent{}, location, false, fmt.Errorf("%w: Markdown identity does not match its path", documentstore.ErrInvalid)
 	}
 	thought.ID = thoughtID
 	thought.OwnerTopicID = location.OwnerTopicID
@@ -259,15 +274,15 @@ func readThoughtLocked(rootPath, thoughtID string) (models.Thought, models.Thoug
 	thought.Path = filepath.ToSlash(relPath)
 	recover, err := flow.SyncProjectionLocked(&thought, &content, true)
 	if err != nil {
-		return models.Thought{}, models.ThoughtContent{}, err
+		return models.Thought{}, models.ThoughtContent{}, location, false, err
 	}
 	thought.DisplayTitle = displayTitle(thought, content)
 	if recover {
 		if err = writeThoughtProjection(rootPath, thought, content); err != nil {
-			return models.Thought{}, models.ThoughtContent{}, err
+			return models.Thought{}, models.ThoughtContent{}, location, true, err
 		}
 	}
-	return thought, content, nil
+	return thought, content, location, recover, nil
 }
 
 // ReadThoughtRaw returns the exact Markdown document stored for thoughtID.
@@ -282,25 +297,31 @@ func ReadThoughtRaw(rootPath string, thoughtID string) ([]byte, error) {
 // ReadThoughtRawUnderLease requires an existing namespace lease. The atomic
 // projection can also be inspected without locking a second source object.
 func ReadThoughtRawUnderLease(rootPath string, thoughtID string) ([]byte, error) {
+	raw, _, err := readThoughtRawAndLocationUnderLease(rootPath, thoughtID)
+	return raw, err
+}
+
+func readThoughtRawAndLocationUnderLease(rootPath string, thoughtID string) ([]byte, models.ObjectLocation, error) {
 	if err := documentflow.For(rootPath).Store.CheckActive(thoughtID); err != nil {
-		return nil, err
+		return nil, models.ObjectLocation{}, err
 	}
 	location, e := objectlocation.For(rootPath).Lookup(thoughtID)
 	if e != nil {
-		return nil, e
+		return nil, models.ObjectLocation{}, e
 	}
 	if e = objectlocation.For(rootPath).Checkpoint("thought_raw_resolved"); e != nil {
-		return nil, e
+		return nil, models.ObjectLocation{}, e
 	}
 	if location.DeletedAt != nil {
-		return nil, os.ErrNotExist
+		return nil, models.ObjectLocation{}, os.ErrNotExist
 	}
 	relPath := location.Placement.ThoughtPath
 	targetPath := filepath.Join(rootPath, filepath.FromSlash(relPath))
 	if err := workspace.EnsureNoSymlinks(rootPath, targetPath); err != nil {
-		return nil, err
+		return nil, models.ObjectLocation{}, err
 	}
-	return os.ReadFile(targetPath)
+	raw, err := os.ReadFile(targetPath)
+	return raw, location, err
 }
 
 func RenderThought(thought models.Thought, content models.ThoughtContent) []byte {

@@ -43,7 +43,38 @@ type Registry struct {
 	privateMu    sync.RWMutex
 	privateRoots []string
 	epoch        uint64
+	lookupCache  sync.Map
 	Fault        func(string) error
+}
+
+const lookupRacyCleanWindow = 25 * time.Millisecond
+
+type cachedObjectLocation struct {
+	epoch      uint64
+	recordPath string
+	modTime    time.Time
+	size       int64
+	loc        models.ObjectLocation
+}
+
+func cloneObjectLocation(l models.ObjectLocation) models.ObjectLocation {
+	out := l
+	if l.ResourceBindingsRef != nil {
+		ref := *l.ResourceBindingsRef
+		out.ResourceBindingsRef = &ref
+	}
+	if l.DeletedAt != nil {
+		ts := *l.DeletedAt
+		out.DeletedAt = &ts
+	}
+	return out
+}
+
+func (r *Registry) clearLookupCache() {
+	r.lookupCache.Range(func(key, _ any) bool {
+		r.lookupCache.Delete(key)
+		return true
+	})
 }
 
 var registries sync.Map
@@ -140,6 +171,22 @@ func (r *Registry) Lookup(id string) (models.ObjectLocation, error) {
 	if e := r.Initialize(); e != nil {
 		return l, e
 	}
+	epoch := r.Epoch()
+	if r.Fault == nil {
+		if rawCached, ok := r.lookupCache.Load(id); ok {
+			if cached, ok := rawCached.(*cachedObjectLocation); ok && cached.epoch == epoch {
+				if recordPath, pathErr := SafePath(r.Root, RecordPath(id)); pathErr == nil && recordPath == cached.recordPath {
+					if info, statErr := os.Lstat(recordPath); statErr == nil &&
+						info.Mode()&os.ModeSymlink == 0 &&
+						info.ModTime().Equal(cached.modTime) &&
+						info.Size() == cached.size {
+						return cloneObjectLocation(cached.loc), nil
+					}
+				}
+			}
+			r.lookupCache.Delete(id)
+		}
+	}
 	e := ReadJSON(r.Root, RecordPath(id), &l)
 	if e == nil {
 		if l.ObjectID != id || l.SchemaVersion != 1 || !ValidLocation(l) {
@@ -158,6 +205,22 @@ func (r *Registry) Lookup(id string) (models.ObjectLocation, error) {
 		}
 		if l.Lifecycle == "recovery_required" {
 			return l, ErrRecovery
+		}
+		if r.Fault == nil {
+			if recordPath, pathErr := SafePath(r.Root, RecordPath(id)); pathErr == nil {
+				if info, statErr := os.Lstat(recordPath); statErr == nil &&
+					info.Mode()&os.ModeSymlink == 0 &&
+					time.Since(info.ModTime()) >= lookupRacyCleanWindow &&
+					r.Epoch() == epoch {
+					r.lookupCache.Store(id, &cachedObjectLocation{
+						epoch:      epoch,
+						recordPath: recordPath,
+						modTime:    info.ModTime(),
+						size:       info.Size(),
+						loc:        cloneObjectLocation(l),
+					})
+				}
+			}
 		}
 	}
 	return l, e
@@ -204,6 +267,7 @@ func (r *Registry) Reserve(id, owner, operation string) (models.ObjectLocation, 
 			return models.ObjectLocation{}, ErrInvalid
 		}
 	}
+	r.lookupCache.Delete(id)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var l models.ObjectLocation
@@ -310,9 +374,11 @@ func (r *Registry) CommitLocation(l models.ObjectLocation, event string) error {
 	if e := r.Prepare(op); e != nil {
 		return e
 	}
+	r.lookupCache.Delete(l.ObjectID)
 	if e := WriteJSON(r.Root, RecordPath(l.ObjectID), l, false); e != nil {
 		return e
 	}
+	r.lookupCache.Delete(l.ObjectID)
 	return r.Complete(op)
 }
 func (r *Registry) SetSearchPolicy(id string, req models.SearchPolicyRequest) (models.ObjectLocation, error) {
@@ -359,6 +425,7 @@ func (r *Registry) SetSearchPolicy(id string, req models.SearchPolicyRequest) (m
 func (r *Registry) MarkDeleted(id string) error {
 	r.Namespace.Lock()
 	defer r.Namespace.Unlock()
+	r.lookupCache.Delete(id)
 	l, e := r.Lookup(id)
 	if e != nil {
 		return e

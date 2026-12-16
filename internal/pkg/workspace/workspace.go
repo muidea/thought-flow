@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"thoughtflow/internal/pkg/appconfig"
@@ -161,6 +162,10 @@ func EnsureNoSymlinks(rootPath, targetPath string) error {
 	return nil
 }
 
+const writableProbeCacheTTL = 15 * time.Second
+
+var writableProbeCache sync.Map
+
 func RuntimeStatus(ws *models.Workspace) models.WorkspaceRuntimeStatus {
 	status := models.WorkspaceRuntimeStatus{Status: "degraded"}
 	if ws == nil {
@@ -177,6 +182,17 @@ func RuntimeStatus(ws *models.Workspace) models.WorkspaceRuntimeStatus {
 	status.ScratchpadPath = ws.ScratchpadPath
 	status.DocumentFormatsPath = ws.DocumentFormatsPath
 	status.GitEnabled = ws.GitEnabled
+	cacheKey := filepath.Clean(ws.RuntimePath)
+	if cached, ok := writableProbeCache.Load(cacheKey); ok {
+		if checkedAt, ok := cached.(time.Time); ok && time.Since(checkedAt) < writableProbeCacheTTL {
+			if info, err := os.Stat(ws.RuntimePath); err == nil && info.IsDir() && info.Mode().Perm()&0o200 != 0 {
+				status.Writable = true
+				status.Status = "ready"
+				return status
+			}
+			writableProbeCache.Delete(cacheKey)
+		}
+	}
 	if err := os.MkdirAll(ws.RuntimePath, 0o755); err != nil {
 		status.Error = err.Error()
 		return status
@@ -189,6 +205,7 @@ func RuntimeStatus(ws *models.Workspace) models.WorkspaceRuntimeStatus {
 	tmpPath := tmp.Name()
 	_ = tmp.Close()
 	_ = os.Remove(tmpPath)
+	writableProbeCache.Store(cacheKey, time.Now())
 	status.Writable = true
 	status.Status = "ready"
 	return status

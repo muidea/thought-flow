@@ -107,36 +107,74 @@ func (s *Store) Head(id string) (models.DocumentHead, error) {
 // ActiveHead is the public lifecycle gate. A missing projection is recoverable;
 // a deleted document is deliberately unavailable even when its journal remains.
 func (s *Store) ActiveHead(id string) (models.DocumentHead, error) {
-	h, e := s.Head(id)
-	if e == nil {
-		e = s.checkLocationActive(id)
+	h, hasHead, e := s.CheckActiveHead(id)
+	if e != nil {
+		return h, e
 	}
-	if e == nil && h.DeletedAt != nil {
-		e = os.ErrNotExist
+	if !hasHead {
+		return h, os.ErrNotExist
 	}
-	return h, e
+	return h, nil
 }
 
 // CheckActive also permits a new, unpublished document.
 func (s *Store) CheckActive(id string) error {
-	if _, e := objectlocation.For(filepath.Dir(s.Root)).Lookup(id); e == nil {
-		if e = s.checkLocationActive(id); e != nil {
-			return e
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
-	h, e := s.Head(id)
-	if os.IsNotExist(e) {
-		return nil
-	}
-	if e == nil && h.DeletedAt != nil {
-		return os.ErrNotExist
-	}
-	if e == nil {
-		return s.checkLocationActive(id)
-	}
+	_, _, e := s.CheckActiveHead(id)
 	return e
+}
+
+// CheckActiveHead performs lifecycle checks and reads head.json with a single
+// location lookup instead of re-reading location and head records multiple times.
+func (s *Store) CheckActiveHead(id string) (models.DocumentHead, bool, error) {
+	var h models.DocumentHead
+	if !idPattern.MatchString(id) {
+		return h, false, ErrInvalid
+	}
+	root := filepath.Dir(s.Root)
+	r := objectlocation.For(root)
+	l, locErr := r.Lookup(id)
+	if locErr == nil {
+		if e := checkLocationActiveRecord(r, l); e != nil {
+			return h, false, e
+		}
+		head, e := s.headForLocation(l)
+		if os.IsNotExist(e) {
+			return h, false, nil
+		}
+		if e != nil {
+			return h, false, e
+		}
+		if head.DeletedAt != nil {
+			return h, false, os.ErrNotExist
+		}
+		return head, true, nil
+	}
+	if !os.IsNotExist(locErr) {
+		return h, false, locErr
+	}
+	headPath := filepath.Join(s.Root, id, "head.json")
+	if check := workspace.EnsureNoSymlinks(root, headPath); check != nil {
+		return h, false, check
+	}
+	e := readJSON(headPath, &h)
+	if os.IsNotExist(e) {
+		return h, false, nil
+	}
+	if e != nil {
+		return h, false, e
+	}
+	return h, false, os.ErrNotExist
+}
+
+func (s *Store) headForLocation(l models.ObjectLocation) (models.DocumentHead, error) {
+	var h models.DocumentHead
+	root := filepath.Dir(s.Root)
+	p := filepath.Join(root, filepath.FromSlash(l.Placement.DocumentRoot), "head.json")
+	if e := workspace.EnsureNoSymlinks(root, p); e != nil {
+		return h, e
+	}
+	e := readJSON(p, &h)
+	return h, e
 }
 
 func (s *Store) checkLocationActive(id string) error {
@@ -145,6 +183,10 @@ func (s *Store) checkLocationActive(id string) error {
 	if e != nil {
 		return e
 	}
+	return checkLocationActiveRecord(r, l)
+}
+
+func checkLocationActiveRecord(r *objectlocation.Registry, l models.ObjectLocation) error {
 	if e := r.CheckManaged(l); e != nil {
 		return e
 	}

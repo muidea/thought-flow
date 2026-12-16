@@ -153,14 +153,13 @@ func (s *Service) SyncProjection(t *models.Thought, c *models.ThoughtContent, ob
 
 // SyncProjectionLocked is called only within the Markdown projection transaction.
 func (s *Service) SyncProjectionLocked(t *models.Thought, c *models.ThoughtContent, observe bool) (bool, error) {
-	if e := s.Store.CheckActive(t.ID); e != nil {
+	h, exists, e := s.Store.CheckActiveHead(t.ID)
+	if e != nil {
 		return false, e
 	}
 	if !typed(*t) {
-		if _, e := s.Store.ActiveHead(t.ID); os.IsNotExist(e) {
+		if !exists {
 			return false, nil
-		} else if e != nil {
-			return false, e
 		}
 		return false, ErrRules
 	}
@@ -182,11 +181,6 @@ func (s *Service) SyncProjectionLocked(t *models.Thought, c *models.ThoughtConte
 			return false, e
 		}
 	}
-	h, e := s.Store.ActiveHead(id)
-	if e != nil && !os.IsNotExist(e) {
-		return false, e
-	}
-	exists := e == nil
 	if t.DocumentExpectedGeneration != nil && h.Generation != *t.DocumentExpectedGeneration {
 		return false, documentstore.ErrConflict
 	}

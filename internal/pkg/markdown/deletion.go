@@ -12,7 +12,9 @@ import (
 // DeleteThought serializes revocation and projection cleanup with all document
 // writes. A durable tombstone also makes interrupted deletion safe to retry.
 func DeleteThought(rootPath, thoughtID string) error {
+	InvalidateThoughtReadCache(rootPath, thoughtID)
 	e := deleteThought(rootPath, thoughtID)
+	InvalidateThoughtReadCache(rootPath, thoughtID)
 	if e != nil {
 		return e
 	}

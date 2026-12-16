@@ -159,6 +159,7 @@ func (r *Registry) rebuildLocations() error {
 			return e
 		}
 	}
+	r.clearLookupCache()
 	if ambiguous {
 		return ErrAmbiguous
 	}
