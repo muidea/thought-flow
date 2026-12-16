@@ -20,6 +20,7 @@ type Stream struct {
 type SubscribeOptions struct {
 	LastEventID string
 	Types       []string
+	SkipHistory bool
 }
 
 type Stats struct {
@@ -171,6 +172,9 @@ func normalizeTypes(types []string) []string {
 
 func replayHistory(history []models.DomainEvent, options SubscribeOptions) []models.DomainEvent {
 	if options.LastEventID == "" {
+		if options.SkipHistory {
+			return nil
+		}
 		return history
 	}
 	for idx, item := range history {

@@ -20,6 +20,7 @@
   function create(deps) {
     const {api, t, escapeHTML: e, markdown, navigate, toast} = deps;
     let listSerial = 0, readSerial = 0, topicSerial = 0, homeSerial = 0;
+    let homeLoaded = false, lastHomeAttentionKey = "";
     let query = {layout: "grouped", kind: "all", state: "", q: "", sort: "updated", page: 1};
     const text = key => e(t(`library.${key}`));
     const label = value => e(t(`library.state.${value}`));
@@ -58,33 +59,52 @@
       const serial=++homeSerial;
       const current=()=>serial===homeSerial&&deps.isHomeCurrent();
       const regions=deps.homeRegions?.()||{};
-      const loading=`<p class="workspace-home-empty" role="status">${text("loading")}</p>`;
-      root.innerHTML=loading;
-      if(regions.stats)regions.stats.innerHTML=loading;
-      if(regions.attention)regions.attention.innerHTML=loading;
-      if(regions.count)regions.count.textContent="";
+      const isInitialHome=!homeLoaded||!root.innerHTML;
+      if(isInitialHome){
+        const loading=`<p class="workspace-home-empty" role="status">${text("loading")}</p>`;
+        root.innerHTML=loading;
+        if(regions.stats)regions.stats.innerHTML=loading;
+        if(regions.attention)regions.attention.innerHTML=loading;
+        if(regions.count)regions.count.textContent="";
+      }
       try {
         const result=await api("/api/content-library?page_size=6&overview=1");
         if(!current())return;
+        homeLoaded=true;
         deps.counts?.(result.counts);
-        if(regions.stats)regions.stats.innerHTML=stats(result.counts);
-        root.innerHTML=(regions.stats?"":stats(result.counts))+`<section class="workspace-recent"><header class="tf-card-header"><h3>${e(t("workspace_ui.recent"))}</h3>${link("#/notes",`${e(t("overview.view_all"))} →`,"workspace-text-link")}</header><div class="library-grid">${result.items.map(item=>card(item,true)).join("")||`<div class="tf-empty"><p>${text("empty")}</p><a class="tf-btn primary" href="#/capture">${e(t("workspace_ui.from_chat"))}</a><a class="tf-btn" href="#/notes?import=1">${e(t("notes.import.title"))}</a></div>`}</div></section>`;
-        if(regions.attention){
-          regions.attention.innerHTML=attentionMarkup(result.attention||[]);
-          regions.attention.querySelectorAll("[data-home-session]").forEach(b=>b.onclick=()=>deps.openSession?.(b.dataset.homeSession));
-          regions.attention.querySelectorAll("[data-home-task]").forEach(b=>b.onclick=async()=>{
-            const a=result.attention[Number(b.dataset.homeTask)];b.disabled=true;
-            try{const run=await api(`/api/document-set-runs/${enc(a.run_id)}`);if(!current())return;const node=regions.attention.querySelector(`[data-home-task-record="${b.dataset.homeTask}"]`);node.innerHTML=`<details open><summary>${text("task_record")}</summary><p>${e(t(`docset.state.${run.state}`))}</p><p>${e(run.error||"")}</p><ol>${(run.calls||[]).map(c=>`<li>${e(c.kind)} · ${e(c.state)}</li>`).join("")}</ol></details>`;}catch(error){if(current())toast(error.message);}finally{if(current())b.disabled=false;}
-          });
+        const nextStatsHTML=stats(result.counts);
+        if(regions.stats&&regions.stats.innerHTML!==nextStatsHTML)regions.stats.innerHTML=nextStatsHTML;
+        const nextRootHTML=(regions.stats?"":nextStatsHTML)+`<section class="workspace-recent"><header class="tf-card-header"><h3>${e(t("workspace_ui.recent"))}</h3>${link("#/notes",`${e(t("overview.view_all"))} →`,"workspace-text-link")}</header><div class="library-grid">${result.items.map(item=>card(item,true)).join("")||`<div class="tf-empty"><p>${text("empty")}</p><a class="tf-btn primary" href="#/capture">${e(t("workspace_ui.from_chat"))}</a><a class="tf-btn" href="#/notes?import=1">${e(t("notes.import.title"))}</a></div>`}</div></section>`;
+        if(root.innerHTML!==nextRootHTML){
+          root.innerHTML=nextRootHTML;
+          deps.bindNoteActions?.(root);
         }
-        if(regions.count)regions.count.textContent=t("overview.attention_count",{n:result.attention_total||0});
+        if(regions.attention){
+          const attentionItems=result.attention||[];
+          const nextAttentionHTML=attentionMarkup(attentionItems);
+          const nextAttentionKey=`${nextAttentionHTML}\0${JSON.stringify(attentionItems.map(a=>[a.run_id||"",a.session_id||""]))}`;
+          if(lastHomeAttentionKey!==nextAttentionKey||regions.attention.innerHTML!==nextAttentionHTML){
+            lastHomeAttentionKey=nextAttentionKey;
+            regions.attention.innerHTML=nextAttentionHTML;
+            regions.attention.querySelectorAll("[data-home-session]").forEach(b=>b.onclick=()=>deps.openSession?.(b.dataset.homeSession));
+            regions.attention.querySelectorAll("[data-home-task]").forEach(b=>b.onclick=async()=>{
+              const a=attentionItems[Number(b.dataset.homeTask)];b.disabled=true;
+              try{const run=await api(`/api/document-set-runs/${enc(a.run_id)}`);if(!current())return;const node=regions.attention.querySelector(`[data-home-task-record="${b.dataset.homeTask}"]`);node.innerHTML=`<details open><summary>${text("task_record")}</summary><p>${e(t(`docset.state.${run.state}`))}</p><p>${e(run.error||"")}</p><ol>${(run.calls||[]).map(c=>`<li>${e(c.kind)} · ${e(c.state)}</li>`).join("")}</ol></details>`;}catch(error){if(current())toast(error.message);}finally{if(current())b.disabled=false;}
+            });
+          }
+        }
+        if(regions.count){
+          const nextCountText=t("overview.attention_count",{n:result.attention_total||0});
+          if(regions.count.textContent!==nextCountText)regions.count.textContent=nextCountText;
+        }
         deps.homeLoaded?.(result);
-        deps.bindNoteActions?.(root);
       }catch(error){if(current()){
+        homeLoaded=false;lastHomeAttentionKey="";
         const failure=`<p role="alert">${e(error.message)}</p>${button("data-reload-home",text("retry"))}`;
         root.innerHTML=failure;root.querySelector("[data-reload-home]").onclick=()=>home(root);
         if(regions.stats)regions.stats.innerHTML=`<p class="workspace-home-empty">${e(t("overview.counts_unavailable"))}</p>`;
         if(regions.attention){regions.attention.innerHTML=failure;regions.attention.querySelector("[data-reload-home]").onclick=()=>home(root);}
+        if(regions.count)regions.count.textContent="";
       }}
     }
     async function list(root, initial) {

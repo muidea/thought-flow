@@ -102,3 +102,31 @@ func TestStableOutboxReplayDoesNotDuplicateStreamHistory(t *testing.T) {
 		t.Fatalf("replayed history entries=%d", len(got))
 	}
 }
+
+func TestStreamSubscribeSkipHistoryStillReplaysOnLastEventID(t *testing.T) {
+	stream := New(10)
+	stream.Publish(models.DomainEvent{EventID: "evt-1", EventType: models.EventThoughtCaptured, ResourceID: "one"})
+	stream.Publish(models.DomainEvent{EventID: "evt-2", EventType: models.EventTopicUpdated, ResourceID: "two"})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	liveOnly := stream.SubscribeWithOptions(ctx1, SubscribeOptions{SkipHistory: true})
+
+	select {
+	case unexpected := <-liveOnly:
+		t.Fatalf("unexpected replayed event %+v when SkipHistory=true without LastEventID", unexpected)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	stream.Publish(models.DomainEvent{EventID: "evt-3", EventType: models.EventThoughtCaptured, ResourceID: "three"})
+	assertNextEvent(t, liveOnly, "evt-3")
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	resumed := stream.SubscribeWithOptions(ctx2, SubscribeOptions{
+		LastEventID: "evt-1",
+		SkipHistory: true,
+	})
+	assertNextEvent(t, resumed, "evt-2")
+	assertNextEvent(t, resumed, "evt-3")
+}

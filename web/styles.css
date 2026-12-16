@@ -2710,6 +2710,10 @@ textarea:focus-visible {
   --tf-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   background: var(--tf-color-bg-layout);
   color: var(--tf-color-text);
@@ -3304,6 +3308,26 @@ a:focus-visible {
   margin-top: 5px;
 }
 
+#workspace-home-stats {
+  min-height: 60px;
+  margin-bottom: 22px;
+}
+
+#workspace-home-stats > .workspace-home-empty {
+  min-height: 60px;
+  display: flex;
+  align-items: center;
+  padding: 0 18px;
+  margin: 0;
+  background: var(--tf-color-bg-container);
+  border: 1px solid var(--tf-color-border);
+  border-radius: var(--tf-border-radius);
+}
+
+#workspace-home-content {
+  min-height: 180px;
+}
+
 .workspace-summary-band {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -3311,7 +3335,7 @@ a:focus-visible {
   border: 1px solid var(--tf-color-border);
   border-radius: var(--tf-border-radius);
   padding: 0;
-  margin-bottom: 22px;
+  margin-bottom: 0;
   overflow: hidden;
 }
 

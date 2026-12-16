@@ -129,3 +129,47 @@ test('document set reader and overview expose revise-in-chat trigger bound to se
  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])),{set_id:'set-9',selection:{kind:'revision',id:'rev-2'}});
  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])),{set_id:'set-9',selection:{kind:'revision',id:'rev-2'}});
 });
+test('home silently refreshes rendered overview without flashing loading and clears stats on failure',async()=>{
+ const pending=[];let rootWrites=0,statsWrites=0;
+ let rootMarkup='',statsMarkup='';
+ const root={querySelectorAll:()=>[],querySelector:()=>({}),get innerHTML(){return rootMarkup;},set innerHTML(v){rootMarkup=v;rootWrites++;}};
+ const stats={get innerHTML(){return statsMarkup;},set innerHTML(v){statsMarkup=v;statsWrites++;}};
+ const attention={innerHTML:'',querySelectorAll:()=>[],querySelector:()=>({})};
+ const count={textContent:''};
+ const ui=load().create({
+  api:()=>new Promise((resolve,reject)=>pending.push({resolve,reject})),
+  t:(k,v)=>k+(v?JSON.stringify(v):''),escapeHTML:x=>String(x??''),date:()=>'',
+  isHomeCurrent:()=>true,homeRegions:()=>({stats,attention,count})
+ });
+ const makePayload=(countNum,title)=>({
+  counts:{content:countNum,sets:0,notes:countNum,drafts:0},
+  items:[{id:'note-1',kind:'thought',title,state:'note'}],
+  attention:[],attention_total:countNum
+ });
+ const first=ui.home(root);
+ assert.match(rootMarkup,/library\.loading/);
+ pending[0].resolve(makePayload(1,'Initial note'));
+ await first;
+ assert.match(rootMarkup,/Initial note/);assert.match(statsMarkup,/>1</);assert.equal(count.textContent,'overview.attention_count{"n":1}');
+ const writesAfterFirstRoot=rootWrites,writesAfterFirstStats=statsWrites;
+
+ const sameRefresh=ui.home(root);
+ assert.doesNotMatch(rootMarkup,/library\.loading/);
+ assert.doesNotMatch(statsMarkup,/library\.loading/);
+ assert.match(rootMarkup,/Initial note/);
+ pending[1].resolve(makePayload(1,'Initial note'));
+ await sameRefresh;
+ assert.equal(rootWrites,writesAfterFirstRoot);
+ assert.equal(statsWrites,writesAfterFirstStats);
+
+ const nextRefresh=ui.home(root);
+ assert.match(rootMarkup,/Initial note/);
+ pending[2].resolve(makePayload(2,'Updated note'));
+ await nextRefresh;
+ assert.match(rootMarkup,/Updated note/);assert.match(statsMarkup,/>2</);assert.equal(count.textContent,'overview.attention_count{"n":2}');
+
+ const failedRefresh=ui.home(root);
+ pending[3].reject(new Error('Refresh failed'));
+ await failedRefresh;
+ assert.match(rootMarkup,/role="alert"/);assert.match(statsMarkup,/overview\.counts_unavailable/);assert.equal(count.textContent,'');
+});

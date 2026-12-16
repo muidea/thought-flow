@@ -1661,6 +1661,64 @@ func TestHandleEventsHonorsLastEventIDAndTypeFilter(t *testing.T) {
 	}
 }
 
+func TestHandleEventsSkipsHistoryWhenReplayDisabled(t *testing.T) {
+	stream := eventstream.New(10)
+	stream.Publish(models.DomainEvent{EventID: "evt-1", EventType: models.EventThoughtCaptured, ResourceID: "one"})
+	stream.Publish(models.DomainEvent{EventID: "evt-2", EventType: models.EventTopicUpdated, ResourceID: "two"})
+	service := &Service{stream: stream}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/events?replay=0", nil).WithContext(ctx)
+	res := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		service.handleEvents(ctx, res, req)
+		close(done)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	stream.Publish(models.DomainEvent{EventID: "evt-3", EventType: models.EventThoughtPatched, ResourceID: "three"})
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("handleEvents did not stop after context cancellation")
+	}
+
+	body := res.Body.String()
+	if strings.Contains(body, "evt-1") || strings.Contains(body, "evt-2") {
+		t.Fatalf("replay=0 without Last-Event-ID should skip initial history:\n%s", body)
+	}
+	if !strings.Contains(body, "evt-3") || !strings.Contains(body, models.EventThoughtPatched) {
+		t.Fatalf("replay=0 should deliver live events published after subscribe:\n%s", body)
+	}
+
+	ctxResume, cancelResume := context.WithCancel(context.Background())
+	reqResume := httptest.NewRequest(http.MethodGet, "/api/events?replay=0", nil).WithContext(ctxResume)
+	reqResume.Header.Set("Last-Event-ID", "evt-1")
+	resResume := httptest.NewRecorder()
+	doneResume := make(chan struct{})
+	go func() {
+		service.handleEvents(ctxResume, resResume, reqResume)
+		close(doneResume)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelResume()
+	select {
+	case <-doneResume:
+	case <-time.After(time.Second):
+		t.Fatalf("resumed handleEvents did not stop after context cancellation")
+	}
+
+	resumeBody := resResume.Body.String()
+	if strings.Contains(resumeBody, "evt-1") {
+		t.Fatalf("resumed stream should not repeat evt-1:\n%s", resumeBody)
+	}
+	if !strings.Contains(resumeBody, "evt-2") || !strings.Contains(resumeBody, "evt-3") {
+		t.Fatalf("replay=0 with Last-Event-ID should replay missed events:\n%s", resumeBody)
+	}
+}
+
 func TestHandleEventsStopsWhenServiceCloses(t *testing.T) {
 	stream := eventstream.New(10)
 	service := New(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, stream, nil, appconfig.Config{})

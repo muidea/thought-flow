@@ -402,7 +402,7 @@ function loadAppFunctionsWith(opts = {}) {
       body: dom.body,
     },
     window: {
-      clearTimeout: () => {},
+      clearTimeout: opts.clearTimeout || (() => {}),
       setTimeout: opts.setTimeout || (() => 0),
       tflow_i18n: stubTflow,
       location: {
@@ -1291,7 +1291,7 @@ test("connectEvents sends all domain events to the settings drawer only", () => 
 
   app.connectEvents();
 
-  assert.equal(sourceURL, "/api/events");
+  assert.equal(sourceURL, "/api/events?replay=0");
   assert.equal(dom.nodes["settings-drawer-event-list"].dataset.empty, "true");
   for (const type of app.DOMAIN_EVENT_TYPES) {
     assert.equal(typeof listeners[type], "function", `${type} should be subscribed`);
@@ -1308,6 +1308,94 @@ test("connectEvents sends all domain events to the settings drawer only", () => 
   assert.equal(dom.nodes["settings-drawer-event-list"].dataset.empty, undefined);
   assert.equal(dom.nodes["settings-drawer-event-list"].children.length, 1);
   assert.match(dom.nodes["settings-drawer-event-list"].children[0].innerHTML, /compose:draft-2/);
+});
+
+test("connectEvents coalesces thought updates and skips list and metrics requests off target pages", async () => {
+  const dom = makeDomStub();
+  const listeners = {};
+  const scheduled = [];
+  const cleared = new Set();
+  const fetches = [];
+  let nextTimerId = 1;
+  function FakeEventSource() {
+    this.addEventListener = (type, handler) => { listeners[type] = handler; };
+  }
+  const app = loadAppFunctionsWith({
+    dom,
+    exposeState: true,
+    EventSource: FakeEventSource,
+    clearTimeout: (id) => cleared.add(id),
+    setTimeout: (fn) => {
+      const id = nextTimerId++;
+      scheduled.push({ id, fn });
+      return id;
+    },
+    fetch: async (url) => {
+      fetches.push(url);
+      if (url === "/api/thoughts") return { ok: true, json: async () => ({ data: [] }) };
+      if (url.startsWith("/api/content-library")) return { ok: true, json: async () => ({ data: { items: [], counts: { content: 0, sets: 0, notes: 0, drafts: 0 }, total: 0, page: 1, page_size: 24 } }) };
+      return { ok: true, json: async () => ({ data: {} }) };
+    },
+  });
+
+  app._state.route = { page: "capture", params: {}, query: {} };
+  app.connectEvents();
+
+  listeners["thought.captured"]({ data: JSON.stringify({ resource_type: "thought", resource_id: "t-1" }) });
+  listeners["thought.refined"]({ data: JSON.stringify({ resource_type: "thought", resource_id: "t-1" }) });
+  listeners["thought.patched"]({ data: JSON.stringify({ resource_type: "thought", resource_id: "t-1" }) });
+
+  assert.equal(fetches.includes("/api/system/metrics"), false);
+  const activeTimers = scheduled.filter((item) => !cleared.has(item.id));
+  assert.equal(activeTimers.length, 1);
+  activeTimers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(fetches.filter((url) => url === "/api/thoughts"), ["/api/thoughts"]);
+  assert.equal(fetches.some((url) => url.startsWith("/api/content-library")), false);
+
+  scheduled.length = 0;
+  cleared.clear();
+  fetches.length = 0;
+  app._state.route = { page: "thoughts", params: {}, query: {} };
+  listeners["thought.patched"]({ data: JSON.stringify({ resource_type: "thought", resource_id: "t-1" }) });
+  const notesTimers = scheduled.filter((item) => !cleared.has(item.id));
+  assert.equal(notesTimers.length, 1);
+  notesTimers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(fetches.filter((url) => url === "/api/thoughts"), ["/api/thoughts"]);
+  assert.equal(fetches.some((url) => url.startsWith("/api/content-library?layout=grouped")), true);
+});
+
+test("renderDashboardCaptureSessions skips redundant DOM rebuilds when markup is unchanged", () => {
+  const dom = makeDomStub();
+  let writes = 0;
+  let markup = "";
+  const originalNode = dom.nodes["dashboard-capture-sessions"];
+  dom.nodes["dashboard-capture-sessions"] = {
+    ...originalNode,
+    dataset: {},
+    get innerHTML() { return markup; },
+    set innerHTML(v) { markup = String(v); writes++; },
+    querySelectorAll: () => [],
+  };
+  const app = loadAppFunctionsWith({ dom, exposeState: true });
+  app._state.capture.sessions = [
+    { sessionId: "s1", title: "Session One", updatedAt: "2026-12-16T01:00:00Z" },
+  ];
+
+  app.renderDashboardCaptureSessions();
+  assert.equal(writes, 1);
+  app.renderDashboardCaptureSessions();
+  assert.equal(writes, 1);
+
+  app._state.capture.sessions = [
+    { sessionId: "s1", title: "Session One Updated", updatedAt: "2026-12-16T01:05:00Z" },
+  ];
+  app.renderDashboardCaptureSessions();
+  assert.equal(writes, 2);
 });
 
 test("renderDashboardCaptureSessions shows recent capture sessions, not event details", () => {

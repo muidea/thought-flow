@@ -1609,9 +1609,12 @@ func (s *Service) handleEvents(ctx context.Context, res http.ResponseWriter, req
 			}
 		}()
 	}
+	replayParam := strings.TrimSpace(req.URL.Query().Get("replay"))
+	skipHistory := strings.EqualFold(replayParam, "0") || strings.EqualFold(replayParam, "false")
 	events := s.stream.SubscribeWithOptions(streamCtx, eventstream.SubscribeOptions{
 		LastEventID: req.Header.Get("Last-Event-ID"),
 		Types:       splitCSV(req.URL.Query().Get("types")),
+		SkipHistory: skipHistory,
 	})
 	heartbeat := s.config.Events.SSEHeartbeat
 	if heartbeat <= 0 {

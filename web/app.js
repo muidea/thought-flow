@@ -369,32 +369,47 @@ if (typeof window !== "undefined") {
 
 async function refreshRouteData(route, options = {}) {
   if (!route || !route.page) return;
+  const bootPromises = options.bootPromises || {};
   switch (route.page) {
     case "dashboard":
-      await Promise.all([loadStatus(), libraryUI().home($("#workspace-home-content")), loadDashboardSessions()]);
+      await Promise.all([
+        bootPromises.status || loadStatus(),
+        libraryUI().home($("#workspace-home-content")),
+        bootPromises.sessions || loadDashboardSessions(),
+      ]);
       break;
     case "capture":
       renderCaptureConversation();
       if (options.force && typeof rehydrateActiveScratchpad === "function") {
         await rehydrateActiveScratchpad();
       }
+      if (!options.initialBoot) loadDocumentProfiles().catch(() => {});
       break;
     case "thoughts":
-      await loadThoughts();
+      await (bootPromises.thoughts || loadThoughts());
       break;
     case "search":
       await runSearch();
       break;
     case "topics":
-      await loadTopics();
+      await (bootPromises.topics || loadTopics());
       break;
     case "settings":
       activateTab(`settings-drawer-${normalizeSettingsSection(route.params.section)}`, $("#settings-drawer"));
-      await Promise.allSettled([loadStatus(),loadPrivacyReport(),loadMetrics(),loadDocumentProfiles()]);
+      await Promise.allSettled([
+        bootPromises.status || loadStatus(),
+        bootPromises.privacy || loadPrivacyReport(),
+        loadMetrics(),
+        bootPromises.profiles || loadDocumentProfiles(),
+      ]);
       break;
     case "compose":
-      await loadComposeDrafts();
+      await (bootPromises.composeDrafts || loadComposeDrafts());
       renderComposeSources();
+      if (!options.initialBoot) loadDocumentProfiles().catch(() => {});
+      break;
+    case "about":
+      if (!options.initialBoot) loadDocumentProfiles().catch(() => {});
       break;
     default:
       break;
@@ -838,8 +853,20 @@ function syncComposeProfileSelect(selectedID = "", selectedVersion = 0) {
  renderComposeDocumentInputs();
 }
 
+const PROFILE_WATCH_PAGES = new Set(["capture", "compose", "about", "settings"]);
+const PROFILE_REFRESH_COOLDOWN_MS = 15000;
+let lastDocumentProfileRefreshAt = 0;
+
+function maybeRefreshDocumentProfilesOnReturn() {
+  if (typeof document !== "undefined" && document.hidden) return;
+  if (!PROFILE_WATCH_PAGES.has(state.route?.page)) return;
+  if (Date.now() - lastDocumentProfileRefreshAt < PROFILE_REFRESH_COOLDOWN_MS) return;
+  loadDocumentProfiles().catch(() => {});
+}
+
 async function loadDocumentProfiles() {
   const payload = await api("/api/document-profiles");
+  lastDocumentProfileRefreshAt = Date.now();
   const profiles = Array.isArray(payload?.profiles) ? payload.profiles : [];
   const issues = Array.isArray(payload?.issues) ? payload.issues : [];
   const changed = JSON.stringify([state.documentProfiles, state.documentProfileIssues]) !== JSON.stringify([profiles, issues]);
@@ -1546,16 +1573,22 @@ function renderDashboardCaptureSessions() {
   const list = $("#dashboard-capture-sessions");
   if (!list) return;
   if(state.homeSessionsError){
-    list.innerHTML=`<p role="alert">${escapeHTML(state.homeSessionsError)}</p><button type="button" class="tf-btn" data-retry-sessions>${escapeHTML(t("library.retry"))}</button>`;
-    list.querySelector("[data-retry-sessions]")?.addEventListener("click",loadDashboardSessions);
+    const errorHTML = `<p role="alert">${escapeHTML(state.homeSessionsError)}</p><button type="button" class="tf-btn" data-retry-sessions>${escapeHTML(t("library.retry"))}</button>`;
+    if (list.dataset?.renderedMarkup !== errorHTML) {
+      list.innerHTML = errorHTML;
+      if (list.dataset) list.dataset.renderedMarkup = errorHTML;
+      list.querySelector("[data-retry-sessions]")?.addEventListener("click",loadDashboardSessions);
+    }
     return;
   }
   const sessions = [...(state.capture.sessions || [])].sort((a,b)=>thoughtTimeValue(b.updatedAt)-thoughtTimeValue(a.updatedAt)||String(a.sessionId).localeCompare(String(b.sessionId))).slice(0, DASHBOARD_CAPTURE_LIMIT);
-  if (sessions.length === 0) {
-    list.innerHTML = `<div class="tf-empty">${escapeHTML(t("empty.no_capture"))}</div>`;
-    return;
-  }
-  list.innerHTML = sessions.map((session) => renderDashboardCaptureSessionItem(session)).join("");
+  const nextHTML = sessions.length === 0
+    ? `<div class="tf-empty">${escapeHTML(t("empty.no_capture"))}</div>`
+    : sessions.map((session) => renderDashboardCaptureSessionItem(session)).join("");
+  if (list.dataset && list.dataset.renderedMarkup === nextHTML) return;
+  list.innerHTML = nextHTML;
+  if (list.dataset) list.dataset.renderedMarkup = nextHTML;
+  if (sessions.length === 0) return;
   list.querySelectorAll("[data-dashboard-session-id]").forEach((item) => {
     item.addEventListener("click", () => {
       const sessionID = item.dataset.dashboardSessionId;
@@ -1851,13 +1884,15 @@ function renderThoughtPanels(snapshot = state.activeThoughtSnapshot) {
   renderThoughtsList();
 }
 
-async function loadThoughts() {
+async function loadThoughts({ refreshList = true } = {}) {
   const thoughts = await api("/api/thoughts");
   state.notes = sortThoughts(Array.isArray(thoughts) ? thoughts : []);
   if (state.activeThoughtSnapshot?.thought?.id) {
     upsertThoughtRecord(state.activeThoughtSnapshot.thought, { render: false });
   }
-  await renderThoughtsList();
+  if (refreshList) {
+    await renderThoughtsList();
+  }
   renderSidebarBadges();
 }
 
@@ -2986,17 +3021,19 @@ async function refreshCaptureSessionsFromServer({reportError=false}={}) {
 // We skip rehydration when the user is already in a session — for
 // example, the in-flight capture from a hot reload shouldn't be
 // overridden by a stale "last active" from disk.
-async function rehydrateActiveScratchpad() {
+async function rehydrateActiveScratchpad({ lastActiveID: preloadedLastActiveID = "", sessionsLoaded = false } = {}) {
   const scope = captureRequestScope();
   if (state.capture.activeScratchpad && state.capture.activeScratchpad.session_id) {
     return;
   }
-  let lastActiveID = "";
-  try {
-    lastActiveID = await refreshCaptureSessionsFromServer();
-    if (!scope.isCurrent()) return;
-  } catch (_) {
-    return;
+  let lastActiveID = preloadedLastActiveID;
+  if (!sessionsLoaded) {
+    try {
+      lastActiveID = await refreshCaptureSessionsFromServer();
+      if (!scope.isCurrent()) return;
+    } catch (_) {
+      return;
+    }
   }
   if (!lastActiveID) return;
   let detail;
@@ -5129,7 +5166,7 @@ function connectEvents() {
   // by persisted capture history, so it never receives internal SSE events.
   const drawerList = $("#settings-drawer-event-list");
   renderEventEmptyState(drawerList);
-  const source = new EventSource("/api/events");
+  const source = new EventSource("/api/events?replay=0");
   source.onmessage = (event) => appendEvent("message", event.data);
   DOMAIN_EVENT_TYPES.forEach((type) => {
     source.addEventListener(type, (event) => {
@@ -5137,7 +5174,7 @@ function connectEvents() {
  if(type.startsWith("document.")) handleDocumentEvent(event.data);
  if((type.startsWith("topic.")||type.startsWith("document.")||type==="thought.ownership_changed")&&collectionWorkspace&&$("#collection-controls")){let notice=$("#collection-change-notice");if(!notice){notice=document.createElement("p");notice.id="collection-change-notice";notice.setAttribute("role","status");$("#collection-controls").appendChild(notice);}notice.textContent=t("workspace.changed");}
       if (type === "topic.updated") loadTopics().catch(() => {});
-      if (type === "thought.captured") loadMetrics().catch(() => {});
+      if (type === "thought.captured" && state.route?.page === "settings") loadMetrics().catch(() => {});
       if (type === "thought.deleted") {
         let deleted; try { deleted = JSON.parse(event.data).resource_id; } catch (_) {}
         if (deleted) {
@@ -5149,7 +5186,7 @@ function connectEvents() {
         }
       }
       if (type.startsWith("thought.")||type.startsWith("document_set.")) {
-        loadThoughts().catch(() => {});
+        scheduleThoughtsRefresh();
         scheduleOverviewRefresh();
       }
       if(type==="topic.content_links_updated"&&state.route?.page==="topics"&&state.activeTopicId&&!$("#topic-content-library")?.hidden){const epoch=topicRequestEpoch,id=state.activeTopicId;libraryUI().topic($("#topic-content-library"),id,()=>topicRequestEpoch===epoch&&state.activeTopicId===id).catch(error=>toast(error.message));}
@@ -5176,10 +5213,17 @@ function connectEvents() {
   };
 }
 
+function scheduleThoughtsRefresh() {
+  window.clearTimeout(state.thoughtsRefreshTimer);
+  state.thoughtsRefreshTimer = window.setTimeout(() => {
+    loadThoughts({ refreshList: state.route?.page === "thoughts" }).catch(() => {});
+  }, 250);
+}
+
 function scheduleOverviewRefresh() {
   if(state.route?.page!=="dashboard")return;
-  clearTimeout(state.homeRefreshTimer);
-  state.homeRefreshTimer=setTimeout(()=>{
+  window.clearTimeout(state.homeRefreshTimer);
+  state.homeRefreshTimer=window.setTimeout(()=>{
     if(state.route?.page!=="dashboard")return;
     libraryUI().home($("#workspace-home-content"));
     loadDashboardSessions();
@@ -5470,7 +5514,7 @@ async function applyRoute(hash = window.location.hash, options = {}) {
   const serial = ++routeApplySerial;
   const route = parseRoute(hash);
   state.route = route;
-  contentLibraryUI?.invalidate();
+  if (!options.initialBoot) contentLibraryUI?.invalidate();
   if(route.page==="thoughts"&&!route.params.thoughtId){state.activeThoughtId="";state.activeThoughtSnapshot=null;}
  ++topicRequestEpoch; ++collectionReadEpoch;
   // Restore DOM inputs / state from the URL query before rendering, so the
@@ -5714,7 +5758,7 @@ function rerenderForLocale() {
 }
 
 async function boot() {
- window.addEventListener("beforeunload",event=>{if(documentEditor?.dirty||isComposeReaderDirty()||$("#capture-composer-input")?.value.trim()){event.preventDefault();event.returnValue="";}});
+  window.addEventListener?.("beforeunload",event=>{if(documentEditor?.dirty||isComposeReaderDirty()||$("#capture-composer-input")?.value.trim()){event.preventDefault();event.returnValue="";}});
   if (typeof tInit === "function") tInit();
   // Apply static translations to data-i18n elements BEFORE the async loaders
   // run, so the initial paint shows the chosen locale. Dynamic elements
@@ -5734,15 +5778,7 @@ async function boot() {
       }
     });
   }
-  await restoreSources().catch((error) => toast(error.message));
-  await loadDocumentProfiles().catch((error) => {
-    state.documentProfiles = [];
-    syncComposeProfileSelect();
-    renderAboutDocumentProfiles();
-    toast(error.message);
-  });
   state.capture.sessions = loadCaptureSessions();
-  renderDashboardCaptureSessions();
   // Sweep any stale cross-tab session locks before we render. Per-key
   // getHolder() only fires for thoughts the user actually opens, but
   // a tab that crashed (or was force-killed) can leave lock entries
@@ -5752,6 +5788,7 @@ async function boot() {
   if (window.tflowSessionLock && typeof window.tflowSessionLock.sweepStaleLocks === "function") {
     try { window.tflowSessionLock.sweepStaleLocks(); } catch (_error) { /* ignore */ }
   }
+  if (!window.location.hash) replaceHashSilently("#/overview");
   bind();
   // Render the source counter once the page is reachable. Done here so the
   // rehydrated count shows even before the user opens the compose page.
@@ -5761,19 +5798,52 @@ async function boot() {
   if (typeof renderCaptureConversation === "function") {
     try { renderCaptureConversation(); } catch (_error) { /* noop before render */ }
   }
-  if (!window.location.hash) window.location.hash = "#/overview";
   state.route = parseRoute(window.location.hash);
   renderRoute();
-  const initial=await Promise.allSettled([loadStatus(),loadPrivacyReport(),loadTopics(),loadComposeDrafts(),loadThoughts()]);
+
+  const bootRestore = restoreSources().catch((error) => toast(error.message));
+  const bootProfiles = loadDocumentProfiles().catch((error) => {
+    state.documentProfiles = [];
+    syncComposeProfileSelect();
+    renderAboutDocumentProfiles();
+    toast(error.message);
+  });
+  const bootStatus = loadStatus();
+  const bootPrivacy = loadPrivacyReport();
+  const bootTopics = loadTopics();
+  const bootComposeDrafts = loadComposeDrafts();
+  const bootThoughts = loadThoughts();
+  const bootSessionsPromise = refreshCaptureSessionsFromServer({
+    reportError: state.route?.page === "dashboard",
+  }).catch((error) => {
+    if (state.route?.page === "dashboard") {
+      state.homeSessionsError = error.message;
+      renderDashboardCaptureSessions();
+    }
+    return "";
+  });
+  const bootPromises = {
+    status: bootStatus,
+    privacy: bootPrivacy,
+    topics: bootTopics,
+    composeDrafts: bootComposeDrafts,
+    thoughts: bootThoughts,
+    sessions: bootSessionsPromise,
+    profiles: bootProfiles,
+  };
+  const routePromise = applyRoute(window.location.hash, { initialBoot: true, bootPromises });
+  const initial=await Promise.allSettled([bootStatus,bootPrivacy,bootTopics,bootComposeDrafts,bootThoughts]);
   for(const result of initial)if(result.status==="rejected")toast(result.reason?.message||t("toast.request_failed"));
-  await applyRoute();
+  await Promise.allSettled([bootRestore,bootProfiles,routePromise]);
   // Land the user back in the most recent uncommitted capture
   // session if there is one, so a refresh doesn't dump them onto
   // an empty composer. The server's last_active_session_id is the
   // authority; the browser does not persist capture session history.
-  await rehydrateActiveScratchpad();
+  const lastActiveID = await bootSessionsPromise;
+  await rehydrateActiveScratchpad({ lastActiveID, sessionsLoaded: true });
   connectEvents();
-  window.setInterval(() => loadDocumentProfiles().catch(() => {}), 5000);
+  window.addEventListener?.("focus", maybeRefreshDocumentProfilesOnReturn);
+  document.addEventListener?.("visibilitychange", maybeRefreshDocumentProfilesOnReturn);
   window.__thoughtflowReady = true;
 }
 
