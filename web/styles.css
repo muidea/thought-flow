@@ -2714,6 +2714,10 @@ html {
   scrollbar-gutter: stable;
 }
 
+html:has(#thought-reader[open]) {
+  scrollbar-gutter: auto;
+}
+
 body {
   background: var(--tf-color-bg-layout);
   color: var(--tf-color-text);
